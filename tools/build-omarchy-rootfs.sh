@@ -129,24 +129,36 @@ case "$(uname -m)" in
 esac
 
 mounted_image=0
+mounted_bind=0
 mounted_cache=0
 mounted_proc=0
 mounted_sys=0
 mounted_dev=0
 mounted_run=0
+loop_dev=""
 
 kill_chroot_daemons() {
   if [ -x "$TARGET/usr/bin/gpgconf" ]; then
     chroot "$TARGET" /usr/bin/gpgconf --homedir /etc/pacman.d/gnupg --kill all >/dev/null 2>&1 || true
   fi
+  local target_real pids=() pid
+  target_real="$(readlink -f "$TARGET")"
   for proc_root in /proc/[0-9]*/root; do
     [ -L "$proc_root" ] || continue
-    if [ "$(readlink -f "$proc_root" 2>/dev/null || true)" = "$(readlink -f "$TARGET")" ]; then
+    if [ "$(readlink -f "$proc_root" 2>/dev/null || true)" = "$target_real" ]; then
       pid="${proc_root#/proc/}"
       pid="${pid%/root}"
       kill -TERM "$pid" 2>/dev/null || true
+      pids+=("$pid")
     fi
   done
+  if [ "${#pids[@]}" -gt 0 ]; then
+    sleep 0.5
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    done
+    sleep 0.5
+  fi
   rm -f "$TARGET"/etc/pacman.d/gnupg/S.*
 }
 
@@ -166,7 +178,27 @@ cleanup() {
   if [ -e "$TARGET/etc/pacman.conf" ]; then
     sed -i '/^# tb323fu-build: off while building$/,+1d' "$TARGET/etc/pacman.conf" || true
   fi
-  [ "$mounted_image" = 1 ] && umount "$TARGET" 2>/dev/null || true
+  sync
+  if [ "$mounted_image" = 1 ]; then
+    local i umount_ok=0
+    for i in 1 2 3 4 5; do
+      if umount "$TARGET"; then
+        umount_ok=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$umount_ok" != 1 ]; then
+      echo "警告: 无法卸载 $TARGET（可能仍被占用）" >&2
+      [ "$st" -eq 0 ] && st=1
+    fi
+  fi
+  if [ "$mounted_bind" = 1 ]; then
+    umount "$TARGET" || echo "警告: 无法卸载 private bind $TARGET" >&2
+  fi
+  if [ -n "$loop_dev" ]; then
+    losetup -d "$loop_dev" || echo "警告: 无法释放 $loop_dev" >&2
+  fi
   exit "$st"
 }
 trap cleanup EXIT
@@ -175,7 +207,9 @@ if [ -n "$IMAGE_PATH" ]; then
   mkdir -p "$(dirname "$IMAGE_PATH")" "$TARGET"
   truncate -s "$IMAGE_SIZE" "$IMAGE_PATH"
   mkfs.ext4 -F -L "$ROOT_PARTLABEL" "$IMAGE_PATH"
-  mount -o loop "$IMAGE_PATH" "$TARGET"
+  mount --bind "$TARGET" "$TARGET" && mount --make-private "$TARGET" && mounted_bind=1
+  loop_dev=$(losetup --find --show "$IMAGE_PATH")
+  mount "$loop_dev" "$TARGET"
   mounted_image=1
 else
   mountpoint -q "$TARGET" || { echo "$TARGET 不是挂载点；如需构建镜像文件请配合 --image" >&2; exit 2; }
@@ -407,6 +441,7 @@ run_in_root '
   if [ -d /etc/skel ]; then
     cp -an /etc/skel/. "/home/$TB323FU_USER/" || true
   fi
+  chown -R "$TB323FU_USER:$TB323FU_USER" "/home/$TB323FU_USER"
 
   # Run official Omarchy first-install user provisioning (zh-CN, cn mirrors, fcitx5, theme)
   if command -v omarchy-provision-user >/dev/null 2>&1; then
