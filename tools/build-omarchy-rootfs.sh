@@ -367,7 +367,7 @@ if [ -n "$HEXAGONRPCD_FROM" ] && [ -d "$HEXAGONRPCD_FROM" ]; then
   done
   mkdir -p "$TARGET/etc/sysusers.d"
   printf 'u fastrpc - "FastRPC (Hexagon DSP sensors)" /var/lib/fastrpc\n' > "$TARGET/etc/sysusers.d/hexagonrpcd.conf"
-  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service 2>/dev/null || true'
+  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service'
 elif [ "${#HEXAGONRPCD_DEBS[@]}" -gt 0 ]; then
   for deb in "${HEXAGONRPCD_DEBS[@]}"; do
     [ -f "$deb" ] || { echo "找不到 hexagonrpcd deb: $deb" >&2; exit 1; }
@@ -382,7 +382,7 @@ elif [ "${#HEXAGONRPCD_DEBS[@]}" -gt 0 ]; then
   done
   mkdir -p "$TARGET/etc/sysusers.d"
   printf 'u fastrpc - "FastRPC (Hexagon DSP sensors)" /var/lib/fastrpc\n' > "$TARGET/etc/sysusers.d/hexagonrpcd.conf"
-  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service tb323fu-sensors-tree.service 2>/dev/null || true'
+  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service'
 fi
 
 # 7. Install tb323fu-platform / helper / settings (from Arch pkgs or upstream helper-v* .deb)
@@ -480,19 +480,21 @@ run_in_root '
   # Enable core desktop + TB323FU hardware services (including safety-critical speaker protection!)
   systemctl enable \
     greetd.service seatd.service NetworkManager.service bluetooth.service \
-    chronyd.service iio-sensor-proxy.service sshd.service \
+    chronyd.service sshd.service \
     tb323fu-gen-ids.service tb323fu-btaddr.service tb323fu-dsp.service \
     tb323fu-audio.service tb323fu-usb-port.service tb323fu-emergency-key.service \
-    tb323fu-kernel-confirm.service tb323fu-zram.service tb323fu-helperd.service \
-    tb323fu-sensors-tree.service 2>/dev/null || true
-  systemctl --global enable tb323fu-speaker-gain.service 2>/dev/null || true
+    tb323fu-kernel-confirm.service tb323fu-zram.service tb323fu-helperd.service
+  [ -f /usr/lib/systemd/system/hexagonrpcd.service ] && systemctl enable hexagonrpcd.service
+  systemctl --global enable tb323fu-speaker-gain.service
 
   # Safety masks: rmtfs -s starts the modem and can reset the SoC; disable conflicting units
   systemctl mask \
     rmtfs.service tqftpserv.service bootmac-bluetooth.service \
-    omarchy-shutdown-ramfs.timer omarchy-shutdown-ramfs.service \
-    omarchy-provision-owner.service NetworkManager-wait-online.service 2>/dev/null || true
-  systemctl disable systemd-timesyncd.service 2>/dev/null || true
+    omarchy-shutdown-ramfs.service omarchy-provision-owner.service \
+    NetworkManager-wait-online.service systemd-networkd-wait-online.service
+  systemctl disable \
+    systemd-timesyncd.service systemd-networkd.service \
+    systemd-networkd.socket systemd-networkd-wait-online.service 2>/dev/null || true
 
   chmod 0755 /etc/pacman.d/gnupg
 '
