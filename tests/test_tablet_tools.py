@@ -55,6 +55,7 @@ class TestSourceJson(unittest.TestCase):
             "gtk4-layer-shell",
             "wtype",
             "python-gobject",
+            "python-cairo",
             "xorg-xwayland",
             "socat",
             "bc",
@@ -213,6 +214,73 @@ class TestAutorotate(unittest.TestCase):
         self.assertIn("ReleaseAccelerometer", src)
         self.assertIn("AccelerometerTilt", src)
         self.assertIn("NO_AUTO_START", src)
+        self.assertIn("omarchy-monitor-modeless.lock", src)
+        self.assertIn("configreloaded>>", src)
+
+    def test_logical_monitor_size_and_compact_bar_sync(self):
+        self.assertEqual(self.mod.logical_monitor_size(1904, 3040, 3.2, 0), (595, 950))
+        self.assertEqual(self.mod.logical_monitor_size(1904, 3040, 3.2, 3), (950, 595))
+        self.assertEqual(self.mod.logical_monitor_size(1904, 3040, 2, 1), (1520, 952))
+
+        wide_layout = {
+            "left": [{"id": "omarchy.menu"}, {"id": "omarchy.workspaces"}, {"id": "omarchy.spacer"}],
+            "centerBegin": [{"id": "omarchy.indicators"}],
+            "center": [{"id": "omarchy.clock", "format": "dddd HH:mm", "formatAlt": "d MMMM"}],
+            "centerEnd": [{"id": "omarchy.elsewhen"}, {"id": "omarchy.weather"}, {"id": "omarchy.system-update"}],
+            "right": [
+                {"id": "omarchy.tray"},
+                {"id": "omarchy.camera"},
+                {"id": "omarchy.bluetooth"},
+                {"id": "omarchy.audio"},
+                {"id": "omarchy.network"},
+                {"id": "omarchy.monitor"},
+                {"id": "tb323fu.tablet-controls"},
+                {"id": "omarchy.power"},
+            ],
+        }
+        compact = self.mod.build_compact_bar_layout(wide_layout)
+        self.assertEqual(compact["centerBegin"], [])
+        self.assertEqual(compact["centerEnd"], [])
+        self.assertEqual(compact["center"][0]["format"], "HH:mm")
+        self.assertEqual(compact["center"][0]["formatAlt"], "d MMMM")
+        self.assertEqual(
+            [e["id"] for e in compact["right"]],
+            ["omarchy.tray", "omarchy.audio", "omarchy.network", "tb323fu.tablet-controls", "omarchy.power"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shell_json = Path(tmp) / "shell.json"
+            state_dir = Path(tmp) / "state"
+            shell_json.write_text(
+                json.dumps({"version": 1, "bar": {"position": "top", "layout": wide_layout}}),
+                encoding="utf-8",
+            )
+            cfg = {"PORTRAIT_COMPACT_BAR": "1", "BAR_COMPACT_MAX_WIDTH": "760"}
+
+            # Wide -> compact saves wide layout
+            r1 = self.mod.sync_bar_layout_for_width(595, cfg, shell_json_path=shell_json, state_dir=state_dir, dry_run=True)
+            self.assertEqual(r1, "compact")
+            saved_wide = json.loads((state_dir / "bar-wide-layout.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_wide, wide_layout)
+
+            # Repeat compact does not overwrite saved wide layout
+            r2 = self.mod.sync_bar_layout_for_width(595, cfg, shell_json_path=shell_json, state_dir=state_dir, dry_run=True)
+            self.assertEqual(r2, "unchanged")
+            self.assertEqual(json.loads((state_dir / "bar-wide-layout.json").read_text(encoding="utf-8")), wide_layout)
+
+            # Compact -> wide restores exact wide layout
+            r3 = self.mod.sync_bar_layout_for_width(950, cfg, shell_json_path=shell_json, state_dir=state_dir, dry_run=True)
+            self.assertEqual(r3, "wide")
+            restored = json.loads(shell_json.read_text(encoding="utf-8"))
+            self.assertEqual(restored["bar"]["layout"], wide_layout)
+
+            # Vertical bar skips compaction
+            shell_json.write_text(
+                json.dumps({"version": 1, "bar": {"position": "left", "layout": wide_layout}}),
+                encoding="utf-8",
+            )
+            r4 = self.mod.sync_bar_layout_for_width(595, cfg, shell_json_path=shell_json, state_dir=state_dir, dry_run=True)
+            self.assertEqual(r4, "unchanged")
 
 
 class TestRefreshCycle(unittest.TestCase):
@@ -392,6 +460,42 @@ class TestFcitx5Osk(unittest.TestCase):
         self.assertEqual(self.mod.floating_size_class(440), "osk-mini")
         self.assertEqual(self.mod.floating_size_class(520), "osk-compact")
         self.assertEqual(self.mod.floating_size_class(720), "")
+
+        # Portrait defaults use 78% width and honor top_safe below the bar
+        pw, px, py = self.mod.clamp_float_geometry(595, 950, None, None, None, est_h=230, top_safe=30)
+        self.assertEqual(pw, 460)
+        self.assertEqual(px, (595 - 460) // 2)
+        self.assertEqual(py, 950 - 230 - 16)
+        self.assertEqual(
+            self.mod.compute_drag_position(100, 300, 120, -400, 595, 950, 460, 250, top_safe=30),
+            (127, 30),
+        )
+        self.assertEqual(
+            self.mod.compute_drag_position(100, 300, -500, 900, 595, 950, 460, 250, top_safe=30),
+            (8, 692),
+        )
+
+    def test_monitor_logical_rect_and_orientation_state(self):
+        self.assertEqual(
+            self.mod.compute_monitor_logical_rect(
+                {"width": 1904, "height": 3040, "scale": 3.2, "transform": 3, "reserved": [0, 26, 0, 0]}
+            ),
+            (950, 595, 26),
+        )
+        self.assertEqual(
+            self.mod.compute_monitor_logical_rect(
+                {"width": 1904, "height": 3040, "scale": 3.2, "transform": 0, "reserved": [0, 26, 0, 0]}
+            ),
+            (595, 950, 26),
+        )
+        self.assertEqual(self.mod.orientation_bucket(595, 950), "portrait")
+        self.assertEqual(self.mod.orientation_bucket(950, 595), "landscape")
+
+        doc = {"mode": "floating", "float_w": 494, "float_x": 228, "float_y": 337}
+        self.assertEqual(self.mod.get_orientation_float_state(doc, "portrait"), (0, None, None))
+        self.mod.set_orientation_float_state(doc, "portrait", 460, 67, 680)
+        self.assertEqual(self.mod.get_orientation_float_state(doc, "portrait"), (460, 67, 680))
+        self.assertEqual(doc["float_w"], 460)
 
     def test_osk_state_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

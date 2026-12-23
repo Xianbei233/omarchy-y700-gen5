@@ -28,5 +28,8 @@
 8. **[horriblename/hyprgrass](https://github.com/horriblename/hyprgrass)**（`hl-0.57.0`，commit `8ca1af717d5b4ea1215a781df52bcef02d7b15e6`）、**[WayfireWM/wf-touch](https://github.com/WayfireWM/wf-touch)**（commit `8974eb0f6a65464b63dd03b842795cb441fb6403`）与 **[ekollof/omarchy-osk](https://github.com/ekollof/omarchy-osk)**（`vendor/hyprgrass-0.57` 版本固定）
    - 提供 Hyprland 0.57.2 原生多指与边缘触控手势插件及 Lua 实时手势（亮度/音量）参考实现（本仓库仅提供构建脚本 `tools/build-hyprgrass.sh` 与异步包装 `tb323fu-hyprgrass-extras.lua`，未内置或加载 `hypr-osk`）。
 
-9. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
+9. **[javon27/omarchy-surface-touch](https://github.com/javon27/omarchy-surface-touch)** 与 **[andreiyurik/omarchy-tablet-mode](https://github.com/andreiyurik/omarchy-tablet-mode)**
+   - 参考了 `hyprctl -j monitors` 动态面板几何检测、`omarchy-monitor-modeless.lock` 避让锁、Hyprland `.socket2.sock` `configreloaded` 后自动恢复方向以及悬浮 Overlay 面板避免相对位移 feedback loop 的拖动设计思路。
+
+10. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
    - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。

@@ -237,6 +237,35 @@ def default_config_path() -> Path:
     return base / "tb323fu" / "osk.json"
 
 
+def orientation_bucket(mon_w: int, mon_h: int) -> str:
+    """Return ``'portrait'`` when height exceeds width, else ``'landscape'``."""
+    return "portrait" if (mon_h > mon_w > 0) else "landscape"
+
+
+def compute_monitor_logical_rect(mon: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Compute ``(logical_w, logical_h, reserved_top)`` from a ``hyprctl -j monitors`` entry."""
+    try:
+        w = int(mon.get("width") or 0)
+        h = int(mon.get("height") or 0)
+        scale = float(mon.get("scale") or 1.0)
+        transform = int(mon.get("transform") or 0)
+    except (TypeError, ValueError):
+        return (0, 0, 26)
+    if w <= 0 or h <= 0 or scale <= 0:
+        return (0, 0, 26)
+    if transform % 2 == 1:
+        w, h = h, w
+    reserved = mon.get("reserved")
+    if isinstance(reserved, (list, tuple)) and len(reserved) >= 2:
+        try:
+            reserved_top = max(0, int(reserved[1]))
+        except (TypeError, ValueError):
+            reserved_top = 26
+    else:
+        reserved_top = 26
+    return (int(round(w / scale)), int(round(h / scale)), reserved_top)
+
+
 def load_osk_state(path: Path) -> Dict[str, Any]:
     """Load persisted OSK dock/float mode and geometry with safe defaults."""
     state: Dict[str, Any] = {
@@ -256,9 +285,81 @@ def load_osk_state(path: Path) -> Dict[str, Any]:
                 state["float_x"] = raw["float_x"]
             if isinstance(raw.get("float_y"), int):
                 state["float_y"] = raw["float_y"]
+            raw_orients = raw.get("orientations")
+            if isinstance(raw_orients, dict):
+                cleaned: Dict[str, Dict[str, Any]] = {}
+                for bucket in ("landscape", "portrait"):
+                    entry = raw_orients.get(bucket)
+                    if isinstance(entry, dict):
+                        cleaned[bucket] = {
+                            "float_w": entry["float_w"]
+                            if isinstance(entry.get("float_w"), int) and entry["float_w"] > 0
+                            else 0,
+                            "float_x": entry["float_x"]
+                            if isinstance(entry.get("float_x"), int)
+                            else None,
+                            "float_y": entry["float_y"]
+                            if isinstance(entry.get("float_y"), int)
+                            else None,
+                        }
+                if cleaned:
+                    state["orientations"] = cleaned
     except (OSError, json.JSONDecodeError, ValueError):
         pass
     return state
+
+
+def get_orientation_float_state(
+    state: Dict[str, Any], bucket: str
+) -> Tuple[int, Optional[int], Optional[int]]:
+    """Return saved ``(float_w, float_x, float_y)`` for ``'landscape'`` or ``'portrait'``."""
+    orients = state.get("orientations")
+    if isinstance(orients, dict) and isinstance(orients.get(bucket), dict):
+        entry = orients[bucket]
+        fw = entry.get("float_w") if isinstance(entry.get("float_w"), int) and entry.get("float_w", 0) > 0 else 0
+        fx = entry.get("float_x") if isinstance(entry.get("float_x"), int) else None
+        fy = entry.get("float_y") if isinstance(entry.get("float_y"), int) else None
+        return (fw, fx, fy)
+    if bucket == "landscape":
+        fw = state.get("float_w") if isinstance(state.get("float_w"), int) and state.get("float_w", 0) > 0 else 0
+        fx = state.get("float_x") if isinstance(state.get("float_x"), int) else None
+        fy = state.get("float_y") if isinstance(state.get("float_y"), int) else None
+        return (fw, fx, fy)
+    return (0, None, None)
+
+
+def set_orientation_float_state(
+    state: Dict[str, Any],
+    bucket: str,
+    float_w: int,
+    float_x: Optional[int],
+    float_y: Optional[int],
+) -> None:
+    """Update per-orientation float geometry while keeping top-level legacy keys synced."""
+    orients = state.setdefault("orientations", {})
+    if not isinstance(orients, dict):
+        orients = {}
+        state["orientations"] = orients
+    if (
+        bucket != "landscape"
+        and "landscape" not in orients
+        and isinstance(state.get("float_w"), int)
+        and state.get("float_w", 0) > 0
+    ):
+        orients["landscape"] = {
+            "float_w": int(state["float_w"]),
+            "float_x": int(state["float_x"]) if isinstance(state.get("float_x"), int) else None,
+            "float_y": int(state["float_y"]) if isinstance(state.get("float_y"), int) else None,
+        }
+    entry = {
+        "float_w": int(float_w or 0),
+        "float_x": int(float_x) if isinstance(float_x, int) else None,
+        "float_y": int(float_y) if isinstance(float_y, int) else None,
+    }
+    orients[bucket] = entry
+    state["float_w"] = entry["float_w"]
+    state["float_x"] = entry["float_x"]
+    state["float_y"] = entry["float_y"]
 
 
 def save_osk_state(path: Path, state: Dict[str, Any]) -> None:
@@ -279,11 +380,15 @@ def clamp_float_geometry(
     float_x: Optional[int],
     float_y: Optional[int],
     est_h: int = 230,
+    top_safe: int = 28,
 ) -> Tuple[int, int, int]:
-    """Clamp floating keyboard width and top-left margin inside monitor bounds."""
+    """Clamp floating keyboard width and top-left position inside monitor bounds."""
     if float_w is None or float_w <= 0:
-        raw_w = int(mon_w * 0.52) if mon_w > 0 else 500
-        raw_w = max(380, min(620, raw_w))
+        if mon_w > 0 and mon_h > mon_w:
+            raw_w = max(340, min(460, int(mon_w * 0.78)))
+        else:
+            raw_w = int(mon_w * 0.52) if mon_w > 0 else 500
+            raw_w = max(380, min(620, raw_w))
     else:
         raw_w = float_w
 
@@ -296,13 +401,35 @@ def clamp_float_geometry(
         max_x = max(8, mon_w - w - 8) if mon_w > 0 else max(8, float_x)
         x = max(8, min(float_x, max_x))
 
+    safe_top = max(28, int(top_safe))
+    default_top = max(32 if safe_top <= 32 else safe_top, mon_h - est_h - 16) if mon_h > 0 else 32
     if float_y is None:
-        y = max(32, mon_h - est_h - 16) if mon_h > 0 else 32
+        y = default_top
     else:
-        max_y = max(28, mon_h - est_h - 8) if mon_h > 0 else max(28, float_y)
-        y = max(28, min(float_y, max_y))
+        max_y = max(safe_top, mon_h - est_h - 8) if mon_h > 0 else max(safe_top, float_y)
+        y = max(safe_top, min(float_y, max_y))
 
     return (w, x, y)
+
+
+def compute_drag_position(
+    origin_x: int,
+    origin_y: int,
+    off_x: float,
+    off_y: float,
+    mon_w: int,
+    mon_h: int,
+    card_w: int,
+    card_h: int,
+    top_safe: int = 28,
+) -> Tuple[int, int]:
+    """Compute 1:1 clamped top-left position from drag start origin and cumulative offset."""
+    safe_top = max(28, int(top_safe))
+    raw_x = int(round(origin_x + off_x))
+    raw_y = int(round(origin_y + off_y))
+    max_x = max(8, mon_w - card_w - 8) if mon_w > 0 else max(8, raw_x)
+    max_y = max(safe_top, mon_h - card_h - 8) if mon_h > 0 else max(safe_top, raw_y)
+    return (max(8, min(raw_x, max_x)), max(safe_top, min(raw_y, max_y)))
 
 
 def floating_size_class(float_w: int) -> str:
@@ -566,9 +693,9 @@ window#tb323fu-osk.osk-floating #osk-root {
   color: rgba(241, 245, 249, 0.85);
   border: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 6px;
-  min-width: 28px;
-  min-height: 26px;
-  padding: 0 5px;
+  min-width: 44px;
+  min-height: 28px;
+  padding: 0 6px;
   font-size: 13px;
 }
 
@@ -632,11 +759,20 @@ def run_app() -> int:
 
             self._config_path = default_config_path()
             saved = load_osk_state(self._config_path)
+            self._state_doc: Dict[str, Any] = saved
             self._mode: str = saved["mode"]
+            self._active_bucket: str = "landscape"
+            self._reserved_top: int = 26
             self._float_w: int = saved["float_w"]
             self._float_x: Optional[int] = saved["float_x"]
             self._float_y: Optional[int] = saved["float_y"]
             self._dragging = False
+            self._drag_origin_x = 0
+            self._drag_origin_y = 0
+            self._drag_bounds: Tuple[int, int, int, int, int] = (0, 0, 30, 494, 230)
+            self._cairo_warned = False
+            self._mon_handler_ids: List[Tuple[Any, int]] = []
+            self._surface_connected = False
 
             self._visible = False
             self._present_pending = False
@@ -651,6 +787,8 @@ def run_app() -> int:
             self._repeat_delay_id = 0
             self._repeat_tick_id = 0
 
+            self.root_box: Optional[Gtk.Box] = None
+            self.float_stage: Optional[Gtk.Fixed] = None
             self.stack: Optional[Gtk.Stack] = None
             self.drag_handle: Optional[Gtk.Label] = None
             self.preedit_label: Optional[Gtk.Label] = None
@@ -714,8 +852,6 @@ def run_app() -> int:
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             root.set_name("osk-root")
             root.set_hexpand(True)
-            win.set_child(root)
-
             root.append(self._build_topbar())
 
             stack = Gtk.Stack()
@@ -728,76 +864,275 @@ def run_app() -> int:
             stack.set_visible_child_name("abc")
             self.stack = stack
             root.append(stack)
+            self.root_box = root
 
+            # Stationary full-screen transparent stage for floating mode so dragging
+            # moves root_box inside Gtk.Fixed instead of shifting the layer surface itself.
+            stage = Gtk.Fixed()
+            stage.set_hexpand(True)
+            stage.set_vexpand(True)
+            drag = Gtk.GestureDrag()
+            drag.set_button(1)
+            drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            drag.connect("drag-begin", self._on_stage_drag_begin)
+            drag.connect("drag-update", self._on_stage_drag_update)
+            drag.connect("drag-end", self._on_stage_drag_end)
+            drag.connect("cancel", self._on_stage_drag_end)
+            stage.add_controller(drag)
+            self.float_stage = stage
+
+            win.set_child(root)
             win.set_visible(False)
+            win.connect("realize", lambda _w: self._on_win_realize())
             self.win = win
+
+            # Initialize active orientation bucket from live monitor geometry.
+            mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+            self._reserved_top = reserved_top
+            self._active_bucket = orientation_bucket(mon_w, mon_h)
+            bw, bx, by = get_orientation_float_state(self._state_doc, self._active_bucket)
+            self._float_w = bw
+            self._float_x = bx
+            self._float_y = by
+
             display = Gdk.Display.get_default()
             if display is not None:
                 mons = display.get_monitors()
-                if mons.get_n_items() > 0:
-                    mon = mons.get_item(0)
-                    if mon is not None:
-                        mon.connect("notify::geometry", lambda *_a: self._sync_monitor_geometry())
+                mons.connect("items-changed", lambda *_a: self._rebind_monitor_listeners())
+                self._rebind_monitor_listeners()
             self._sync_monitor_geometry()
 
-        def _get_monitor_geometry(self) -> Tuple[int, int]:
+        def _rebind_monitor_listeners(self) -> None:
+            for mon, hid in self._mon_handler_ids:
+                try:
+                    mon.disconnect(hid)
+                except Exception:
+                    pass
+            self._mon_handler_ids = []
             display = Gdk.Display.get_default()
             if display is None:
-                return (0, 0)
+                return
+            mons = display.get_monitors()
+            for i in range(mons.get_n_items()):
+                mon = mons.get_item(i)
+                if mon is not None:
+                    hid = mon.connect("notify::geometry", lambda *_a: self._sync_monitor_geometry())
+                    self._mon_handler_ids.append((mon, hid))
+            self._sync_monitor_geometry()
+
+        def _on_win_realize(self) -> None:
+            if self.win is None or self._surface_connected:
+                return
+            surface = self.win.get_surface()
+            if surface is None:
+                return
+            self._surface_connected = True
+            surface.connect("notify::width", lambda *_a: self._sync_monitor_geometry())
+            surface.connect("notify::height", lambda *_a: self._sync_monitor_geometry())
+
+        def _get_monitor_geometry(self) -> Tuple[int, int, int]:
+            if shutil.which("hyprctl"):
+                try:
+                    res = subprocess.run(
+                        ["hyprctl", "-j", "monitors"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                        check=False,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        monitors = json.loads(res.stdout)
+                        if isinstance(monitors, list) and monitors:
+                            chosen = None
+                            for mon in monitors:
+                                if mon.get("focused"):
+                                    chosen = mon
+                                    break
+                            if chosen is None:
+                                for mon in monitors:
+                                    if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
+                                        chosen = mon
+                                        break
+                            if chosen is None:
+                                chosen = monitors[0]
+                            mw, mh, rtop = compute_monitor_logical_rect(chosen)
+                            if mw > 0 and mh > 0:
+                                return (mw, mh, rtop)
+                except Exception:
+                    pass
+            display = Gdk.Display.get_default()
+            if display is None:
+                return (0, 0, 26)
             mons = display.get_monitors()
             if mons.get_n_items() == 0:
-                return (0, 0)
+                return (0, 0, 26)
             mon = mons.get_item(0)
             if mon is None:
-                return (0, 0)
+                return (0, 0, 26)
             geom = mon.get_geometry()
-            return (int(geom.width), int(geom.height))
+            return (int(geom.width), int(geom.height), self._reserved_top)
+
+        def _measure_card_size(self, target_w: int) -> Tuple[int, int]:
+            if self.root_box is None:
+                return (target_w, 230)
+            alloc_w = self.root_box.get_width()
+            alloc_h = self.root_box.get_height()
+            if alloc_w > 0 and alloc_h > 0 and abs(alloc_w - target_w) <= 8:
+                return (alloc_w, alloc_h)
+            try:
+                _min_h, nat_h, _mb, _nb = self.root_box.measure(Gtk.Orientation.VERTICAL, target_w)
+                if nat_h > 0:
+                    return (target_w, int(nat_h))
+            except Exception:
+                pass
+            return (target_w, 200 if target_w <= 460 else 250)
+
+        def _set_input_region_full(self) -> None:
+            if self.win is None:
+                return
+            surface = self.win.get_surface()
+            if surface is not None:
+                surface.set_input_region(None)
+
+        def _refresh_floating_input_region(self) -> bool:
+            if self.win is None or self.root_box is None or self.float_stage is None:
+                return GLib.SOURCE_REMOVE
+            if self._mode != "floating" or self._dragging:
+                return GLib.SOURCE_REMOVE
+            surface = self.win.get_surface()
+            if surface is None:
+                return GLib.SOURCE_REMOVE
+            mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+            self._reserved_top = reserved_top
+            top_safe = reserved_top + 4
+            card_w, card_h = self._measure_card_size(self._float_w or 494)
+            w, x, y = clamp_float_geometry(
+                mon_w,
+                mon_h,
+                card_w,
+                self._float_x,
+                self._float_y,
+                est_h=card_h,
+                top_safe=top_safe,
+            )
+            if x != self._float_x or y != self._float_y:
+                self._float_x = x
+                self._float_y = y
+                if self.root_box.get_parent() is self.float_stage:
+                    self.float_stage.move(self.root_box, x, y)
+            try:
+                import cairo
+
+                region = cairo.Region(
+                    cairo.RectangleInt(int(x), int(y), max(1, int(w)), max(1, int(card_h)))
+                )
+                surface.set_input_region(region)
+            except Exception as exc:
+                if not self._cairo_warned:
+                    self._cairo_warned = True
+                    print(
+                        f"tb323fu-fcitx5-osk: cairo input region unavailable: {exc}",
+                        file=sys.stderr,
+                    )
+            return GLib.SOURCE_REMOVE
 
         def _persist_state(self) -> None:
-            save_osk_state(
-                self._config_path,
-                {
-                    "mode": self._mode,
-                    "float_w": int(self._float_w or 0),
-                    "float_x": self._float_x,
-                    "float_y": self._float_y,
-                },
+            self._state_doc["mode"] = self._mode
+            set_orientation_float_state(
+                self._state_doc,
+                self._active_bucket,
+                int(self._float_w or 0),
+                self._float_x,
+                self._float_y,
             )
+            save_osk_state(self._config_path, self._state_doc)
 
         def _sync_monitor_geometry(self) -> None:
             self._apply_layout(remap_if_visible=False)
 
         def _apply_layout(self, remap_if_visible: bool = False) -> None:
-            if self.win is None:
+            if self.win is None or self.root_box is None or self.float_stage is None:
                 return
-            mon_w, mon_h = self._get_monitor_geometry()
+            mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+            self._reserved_top = reserved_top
+            bucket = orientation_bucket(mon_w, mon_h)
+            if bucket != self._active_bucket:
+                self._active_bucket = bucket
+                bw, bx, by = get_orientation_float_state(self._state_doc, bucket)
+                self._float_w = bw
+                self._float_x = bx
+                self._float_y = by
+            top_safe = reserved_top + 4
             floating = self._mode == "floating"
-            if Gtk4LayerShell.is_supported():
-                if floating:
-                    est_h = 200 if (self._float_w and self._float_w <= 460) else 230
-                    w, x, y = clamp_float_geometry(
-                        mon_w, mon_h, self._float_w, self._float_x, self._float_y, est_h=est_h
-                    )
-                    self._float_w = w
-                    self._float_x = x
-                    self._float_y = y
-                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
-                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, False)
-                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
-                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, False)
-                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.LEFT, x)
-                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.TOP, y)
-                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.RIGHT, 0)
-                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.BOTTOM, 0)
-                    self.win.set_size_request(w, -1)
-                    self.win.set_default_size(w, -1)
-                    self.win.add_css_class("osk-floating")
-                    self.win.remove_css_class("osk-compact")
-                    self.win.remove_css_class("osk-mini")
-                    density = floating_size_class(w)
-                    if density:
-                        self.win.add_css_class(density)
+
+            if floating:
+                w, _tmp_x, _tmp_y = clamp_float_geometry(
+                    mon_w, mon_h, self._float_w, self._float_x, self._float_y, est_h=230, top_safe=top_safe
+                )
+                self.root_box.set_size_request(w, -1)
+                self.win.add_css_class("osk-floating")
+                self.win.remove_css_class("osk-compact")
+                self.win.remove_css_class("osk-mini")
+                density = floating_size_class(w)
+                if density:
+                    self.win.add_css_class(density)
+                _card_w, card_h = self._measure_card_size(w)
+                w, x, y = clamp_float_geometry(
+                    mon_w,
+                    mon_h,
+                    w,
+                    self._float_x,
+                    self._float_y,
+                    est_h=card_h,
+                    top_safe=top_safe,
+                )
+                self._float_w = w
+                self._float_x = x
+                self._float_y = y
+
+                parent = self.root_box.get_parent()
+                if parent is not self.float_stage:
+                    if parent is self.win:
+                        self.win.set_child(None)
+                    elif parent is not None:
+                        parent.remove(self.root_box)
+                    if self.win.get_child() is not self.float_stage:
+                        self.win.set_child(self.float_stage)
+                    self.float_stage.put(self.root_box, x, y)
                 else:
+                    if self.win.get_child() is not self.float_stage:
+                        self.win.set_child(self.float_stage)
+                    self.float_stage.move(self.root_box, x, y)
+
+                if Gtk4LayerShell.is_supported():
+                    Gtk4LayerShell.set_exclusive_zone(self.win, -1)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+                    for edge in (
+                        Gtk4LayerShell.Edge.LEFT,
+                        Gtk4LayerShell.Edge.TOP,
+                        Gtk4LayerShell.Edge.RIGHT,
+                        Gtk4LayerShell.Edge.BOTTOM,
+                    ):
+                        Gtk4LayerShell.set_margin(self.win, edge, 0)
+                self.win.set_size_request(-1, -1)
+                if mon_w > 0 and mon_h > 0:
+                    self.win.set_default_size(mon_w, mon_h)
+                GLib.idle_add(self._refresh_floating_input_region)
+            else:
+                parent = self.root_box.get_parent()
+                if parent is not self.win:
+                    if parent is self.float_stage:
+                        self.float_stage.remove(self.root_box)
+                    elif parent is not None:
+                        parent.remove(self.root_box)
+                    if self.win.get_child() is not self.root_box:
+                        self.win.set_child(self.root_box)
+                self.root_box.set_size_request(-1, -1)
+                if Gtk4LayerShell.is_supported():
+                    Gtk4LayerShell.set_exclusive_zone(self.win, 0)
                     Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, False)
                     Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
                     Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
@@ -809,19 +1144,16 @@ def run_app() -> int:
                         Gtk4LayerShell.Edge.BOTTOM,
                     ):
                         Gtk4LayerShell.set_margin(self.win, edge, 0)
-                    if mon_w > 0:
-                        self.win.set_size_request(mon_w, -1)
-                        self.win.set_default_size(mon_w, -1)
-                    self.win.remove_css_class("osk-floating")
-                    self.win.remove_css_class("osk-mini")
-                    if is_compact_viewport(mon_w, mon_h):
-                        self.win.add_css_class("osk-compact")
-                    else:
-                        self.win.remove_css_class("osk-compact")
-            else:
                 if mon_w > 0:
                     self.win.set_size_request(mon_w, -1)
                     self.win.set_default_size(mon_w, -1)
+                self.win.remove_css_class("osk-floating")
+                self.win.remove_css_class("osk-mini")
+                if is_compact_viewport(mon_w, mon_h):
+                    self.win.add_css_class("osk-compact")
+                else:
+                    self.win.remove_css_class("osk-compact")
+                self._set_input_region_full()
 
             if self.drag_handle is not None:
                 self.drag_handle.set_visible(floating)
@@ -848,47 +1180,91 @@ def run_app() -> int:
         def _resize_float(self, delta: int) -> None:
             if self._mode != "floating":
                 return
-            mon_w, mon_h = self._get_monitor_geometry()
+            mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+            self._reserved_top = reserved_top
+            top_safe = reserved_top + 4
             cur_w, cur_x, cur_y = clamp_float_geometry(
-                mon_w, mon_h, self._float_w, self._float_x, self._float_y
+                mon_w, mon_h, self._float_w, self._float_x, self._float_y, top_safe=top_safe
             )
-            new_w, new_x, new_y = clamp_float_geometry(mon_w, mon_h, cur_w + delta, cur_x, cur_y)
+            new_w, new_x, new_y = clamp_float_geometry(
+                mon_w, mon_h, cur_w + delta, cur_x, cur_y, top_safe=top_safe
+            )
             self._float_w = new_w
             self._float_x = new_x
             self._float_y = new_y
-            self._apply_layout(remap_if_visible=True)
+            self._apply_layout(remap_if_visible=False)
             self._persist_state()
 
-        def _on_drag_begin(self, _gesture, _start_x: float, _start_y: float) -> None:
-            self._dragging = True
+        def _hit_drag_handle(self, sx: float, sy: float) -> bool:
+            if self.drag_handle is None or self.float_stage is None or not self.drag_handle.get_visible():
+                return False
+            try:
+                ok, rect = self.drag_handle.compute_bounds(self.float_stage)
+                if ok:
+                    pad = 6.0
+                    return (
+                        rect.origin.x - pad <= sx <= rect.origin.x + rect.size.width + pad
+                        and rect.origin.y - pad <= sy <= rect.origin.y + rect.size.height + pad
+                    )
+            except Exception:
+                pass
+            fx = self._float_x or 0
+            fy = self._float_y or 0
+            return fx <= sx <= fx + 60 and fy <= sy <= fy + 40
 
-        def _on_drag_update(self, _gesture, off_x: float, off_y: float) -> None:
-            if not self._dragging or self._mode != "floating" or self.win is None:
+        def _on_stage_drag_begin(self, gesture, start_x: float, start_y: float) -> None:
+            if self._mode != "floating" or not self._hit_drag_handle(start_x, start_y):
+                gesture.set_state(Gtk.EventSequenceState.DENIED)
                 return
-            if abs(off_x) < 2 and abs(off_y) < 2:
-                return
-            mon_w, mon_h = self._get_monitor_geometry()
-            cur_w, cur_x, cur_y = clamp_float_geometry(
-                mon_w, mon_h, self._float_w, self._float_x, self._float_y
-            )
-            est_h = 200 if cur_w <= 460 else 230
-            w, nx, ny = clamp_float_geometry(
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._dragging = True
+            mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+            self._reserved_top = reserved_top
+            top_safe = reserved_top + 4
+            card_w, card_h = self._measure_card_size(self._float_w or 494)
+            w, x, y = clamp_float_geometry(
                 mon_w,
                 mon_h,
-                cur_w,
-                cur_x + int(round(off_x)),
-                cur_y + int(round(off_y)),
-                est_h=est_h,
+                card_w,
+                self._float_x,
+                self._float_y,
+                est_h=card_h,
+                top_safe=top_safe,
             )
             self._float_w = w
+            self._float_x = x
+            self._float_y = y
+            self._drag_origin_x = x
+            self._drag_origin_y = y
+            self._drag_bounds = (mon_w, mon_h, top_safe, w, card_h)
+            # Capture full overlay input while dragging so fast finger swings stay tracked.
+            self._set_input_region_full()
+
+        def _on_stage_drag_update(self, _gesture, off_x: float, off_y: float) -> None:
+            if not self._dragging or self._mode != "floating" or self.root_box is None or self.float_stage is None:
+                return
+            mon_w, mon_h, top_safe, card_w, card_h = self._drag_bounds
+            nx, ny = compute_drag_position(
+                self._drag_origin_x,
+                self._drag_origin_y,
+                off_x,
+                off_y,
+                mon_w,
+                mon_h,
+                card_w,
+                card_h,
+                top_safe=top_safe,
+            )
             self._float_x = nx
             self._float_y = ny
-            if Gtk4LayerShell.is_supported():
-                Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.LEFT, nx)
-                Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.TOP, ny)
+            if self.root_box.get_parent() is self.float_stage:
+                self.float_stage.move(self.root_box, nx, ny)
 
-        def _on_drag_end(self, _gesture, _off_x: float, _off_y: float) -> None:
+        def _on_stage_drag_end(self, *_args) -> None:
+            if not self._dragging:
+                return
             self._dragging = False
+            GLib.idle_add(self._refresh_floating_input_region)
             self._persist_state()
 
         def _make_button(
@@ -927,12 +1303,6 @@ def run_app() -> int:
             drag_handle.set_name("osk-drag-handle")
             drag_handle.set_focusable(False)
             drag_handle.set_visible(self._mode == "floating")
-            drag = Gtk.GestureDrag()
-            drag.set_button(1)
-            drag.connect("drag-begin", self._on_drag_begin)
-            drag.connect("drag-update", self._on_drag_update)
-            drag.connect("drag-end", self._on_drag_end)
-            drag_handle.add_controller(drag)
             self.drag_handle = drag_handle
             bar.append(drag_handle)
 
@@ -1226,6 +1596,8 @@ def run_app() -> int:
                     self.fn_btn.add_css_class("osk-active")
                 else:
                     self.fn_btn.remove_css_class("osk-active")
+            if self._mode == "floating":
+                GLib.idle_add(self._refresh_floating_input_region)
 
         def _toggle_fn_page(self) -> None:
             self._set_page("abc" if self._page == "fn" else "fn")
@@ -1323,6 +1695,8 @@ def run_app() -> int:
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(False)
                 self.next_btn.set_visible(False)
+            if self._mode == "floating":
+                GLib.idle_add(self._refresh_floating_input_region)
 
         def _set_candidates(
             self,
@@ -1355,6 +1729,8 @@ def run_app() -> int:
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(bool(has_next))
                 self.next_btn.set_visible(show_paging)
+            if self._mode == "floating":
+                GLib.idle_add(self._refresh_floating_input_region)
 
         # --- Key repeat for BackSpace ---
 
@@ -1410,10 +1786,15 @@ def run_app() -> int:
             self._present_pending = False
             if self._visible and self.win is not None:
                 self.win.present()
+                if self._mode == "floating":
+                    GLib.idle_add(self._refresh_floating_input_region)
+                else:
+                    self._set_input_region_full()
             return GLib.SOURCE_REMOVE
 
         def _hide_keyboard(self) -> None:
             self._cancel_repeat()
+            self._dragging = False
             self._visible = False
             self._clear_candidates()
             self._reset_all_modifiers()
@@ -1583,21 +1964,39 @@ def run_app() -> int:
                 invocation.return_value(None)
             elif method_name == "SetFloatGeometry":
                 req_w, req_x, req_y = parameters.unpack()
-                mon_w, mon_h = self._get_monitor_geometry()
+                mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+                self._reserved_top = reserved_top
+                top_safe = reserved_top + 4
                 cur_x = self._float_x if req_x < 0 else req_x
                 cur_y = self._float_y if req_y < 0 else req_y
                 cur_w = self._float_w if req_w <= 0 else req_w
-                w, x, y = clamp_float_geometry(mon_w, mon_h, cur_w, cur_x, cur_y)
+                w, _tx, _ty = clamp_float_geometry(mon_w, mon_h, cur_w, cur_x, cur_y, top_safe=top_safe)
+                _cw, card_h = self._measure_card_size(w)
+                w, x, y = clamp_float_geometry(
+                    mon_w, mon_h, w, cur_x, cur_y, est_h=card_h, top_safe=top_safe
+                )
                 self._float_w = w
                 self._float_x = x
                 self._float_y = y
-                self._apply_layout(remap_if_visible=True)
+                self._apply_layout(remap_if_visible=False)
                 self._persist_state()
                 invocation.return_value(None)
             elif method_name == "GetState":
-                mon_w, mon_h = self._get_monitor_geometry()
+                mon_w, mon_h, reserved_top = self._get_monitor_geometry()
+                self._reserved_top = reserved_top
+                top_safe = reserved_top + 4
+                w, _tx, _ty = clamp_float_geometry(
+                    mon_w, mon_h, self._float_w, self._float_x, self._float_y, top_safe=top_safe
+                )
+                _cw, card_h = self._measure_card_size(w)
                 w, x, y = clamp_float_geometry(
-                    mon_w, mon_h, self._float_w, self._float_x, self._float_y
+                    mon_w,
+                    mon_h,
+                    w,
+                    self._float_x,
+                    self._float_y,
+                    est_h=card_h,
+                    top_safe=top_safe,
                 )
                 invocation.return_value(GLib.Variant("(siii)", (self._mode, w, x, y)))
             else:

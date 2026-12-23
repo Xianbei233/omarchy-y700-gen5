@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 
@@ -42,7 +43,18 @@ DEFAULT_CONFIG = {
     "ORIENT_RIGHT_UP": "3",
     "DEBOUNCE_MS": "350",
     "LOCK_LANDSCAPE_WITH_KEYBOARD": "0",
+    "PORTRAIT_COMPACT_BAR": "1",
+    "BAR_COMPACT_MAX_WIDTH": "760",
 }
+
+COMPACT_BAR_LEFT_IDS = ("omarchy.menu", "omarchy.workspaces")
+COMPACT_BAR_RIGHT_IDS = (
+    "omarchy.tray",
+    "omarchy.audio",
+    "omarchy.network",
+    "tb323fu.tablet-controls",
+    "omarchy.power",
+)
 
 ORIENT_KEYS = {
     "normal": "ORIENT_NORMAL",
@@ -213,6 +225,159 @@ def build_hyprctl_eval(monitor_name, transform, scale=2, width=None, height=None
     )
 
 
+def logical_monitor_size(width, height, scale=1.0, transform=0):
+    """Return logical (width, height) after applying scale and 90/270-degree transform."""
+    try:
+        w = int(width or 0)
+        h = int(height or 0)
+        s = float(scale or 1.0)
+        t = int(transform or 0)
+    except (TypeError, ValueError):
+        return (0, 0)
+    if w <= 0 or h <= 0 or s <= 0:
+        return (0, 0)
+    if t % 2 == 1:
+        w, h = h, w
+    return (int(round(w / s)), int(round(h / s)))
+
+
+def _entry_id(entry):
+    if isinstance(entry, dict):
+        return str(entry.get("id", ""))
+    if isinstance(entry, str):
+        return entry
+    return ""
+
+
+def build_compact_bar_layout(layout):
+    """Build a collision-free top-bar layout for narrow portrait tablet widths."""
+    src = layout if isinstance(layout, dict) else {}
+    left = [e for e in (src.get("left") or []) if _entry_id(e) in COMPACT_BAR_LEFT_IDS]
+    if not left:
+        left = [{"id": i} for i in COMPACT_BAR_LEFT_IDS]
+
+    clock_entry = None
+    for e in src.get("center") or []:
+        if _entry_id(e) == "omarchy.clock" and isinstance(e, dict):
+            clock_entry = dict(e)
+            break
+    if clock_entry is None:
+        clock_entry = {"id": "omarchy.clock"}
+    clock_entry["format"] = "HH:mm"
+
+    right = [e for e in (src.get("right") or []) if _entry_id(e) in COMPACT_BAR_RIGHT_IDS]
+    return {
+        "left": left,
+        "centerBegin": [],
+        "center": [clock_entry],
+        "centerEnd": [],
+        "right": right,
+    }
+
+
+def _atomic_write_text(path, text):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(p)
+
+
+def sync_bar_layout_for_width(logical_w, cfg, *, shell_json_path=None, state_dir=None, dry_run=False):
+    """Switch Omarchy's horizontal bar between compact portrait and saved wide layouts."""
+    if str(cfg.get("PORTRAIT_COMPACT_BAR", "1")) != "1":
+        return "disabled"
+    if not logical_w or logical_w <= 0:
+        return "unchanged"
+    try:
+        max_w = int(cfg.get("BAR_COMPACT_MAX_WIDTH", "760") or "760")
+    except ValueError:
+        max_w = 760
+
+    cfg_path = Path(shell_json_path) if shell_json_path else (
+        Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "omarchy" / "shell.json"
+    )
+    if not cfg_path.is_file():
+        return "unchanged"
+    try:
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return "unchanged"
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        return "unchanged"
+    bar = doc.get("bar")
+    if not isinstance(bar, dict):
+        return "unchanged"
+    if bar.get("position", "top") in ("left", "right"):
+        return "unchanged"
+    cur_layout = bar.get("layout")
+    if not isinstance(cur_layout, dict):
+        return "unchanged"
+
+    st_dir = Path(state_dir) if state_dir else (
+        Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "tb323fu"
+    )
+    wide_file = st_dir / "bar-wide-layout.json"
+    mode_file = st_dir / "bar-mode"
+    try:
+        cur_mode = mode_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        cur_mode = ""
+
+    def reload_shell():
+        if dry_run or not shutil.which("omarchy-shell"):
+            return
+        env = dict(os.environ)
+        env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+        subprocess.run(
+            ["omarchy-shell", "-q", "shell", "reloadConfig"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+
+    if logical_w < max_w:
+        compact = build_compact_bar_layout(cur_layout)
+        if cur_mode != "compact" and (not wide_file.is_file() or cur_layout != compact):
+            _atomic_write_text(wide_file, json.dumps(cur_layout, indent=2) + "\n")
+        if cur_layout != compact or cur_mode != "compact":
+            bar["layout"] = compact
+            _atomic_write_text(cfg_path, json.dumps(doc, indent=2) + "\n")
+            _atomic_write_text(mode_file, "compact\n")
+            reload_shell()
+            return "compact"
+        return "unchanged"
+
+    if cur_mode == "compact" and wide_file.is_file():
+        try:
+            wide_layout = json.loads(wide_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return "unchanged"
+        if isinstance(wide_layout, dict):
+            bar["layout"] = wide_layout
+            _atomic_write_text(cfg_path, json.dumps(doc, indent=2) + "\n")
+            _atomic_write_text(mode_file, "wide\n")
+            reload_shell()
+            return "wide"
+    elif cur_mode != "compact":
+        try:
+            saved_wide = json.loads(wide_file.read_text(encoding="utf-8")) if wide_file.is_file() else None
+        except (OSError, json.JSONDecodeError, ValueError):
+            saved_wide = None
+        if saved_wide != cur_layout:
+            _atomic_write_text(wide_file, json.dumps(cur_layout, indent=2) + "\n")
+        if cur_mode != "wide":
+            _atomic_write_text(mode_file, "wide\n")
+    return "unchanged"
+
+
+def modeless_lock_active():
+    """Omarchy holds omarchy-monitor-modeless.lock during monitor recovery reloads."""
+    return (runtime_dir() / "omarchy-monitor-modeless.lock").exists()
+
+
 def apply_transform(orientation, cfg, *, dry_run=False, force=False, last_transform=None):
     if not force and lock_file_path().exists():
         return last_transform, False
@@ -230,6 +395,10 @@ def apply_transform(orientation, cfg, *, dry_run=False, force=False, last_transf
     if not force and transform == last_transform:
         return last_transform, False
 
+    return _apply_transform_value(transform, cfg, dry_run=dry_run, last_transform=last_transform)
+
+
+def _apply_transform_value(transform, cfg, *, dry_run=False, last_transform=None):
     monitor_name = cfg.get("MONITOR_NAME", "DSI-1")
     scale = cfg.get("DEFAULT_SCALE", "2")
     width = height = refresh = None
@@ -272,6 +441,8 @@ def apply_transform(orientation, cfg, *, dry_run=False, force=False, last_transf
             text=True,
         )
         if res.returncode == 0:
+            logical_w, _logical_h = logical_monitor_size(width, height, scale=scale, transform=transform)
+            sync_bar_layout_for_width(logical_w, cfg, dry_run=False)
             return transform, True
         err = (res.stderr or res.stdout or "").strip()
         print(
@@ -301,6 +472,7 @@ def run_daemon(cfg):
         "pending_orient": None,
         "owner_delay_source": None,
         "verify_source": None,
+        "reload_source": None,
         "reclaim_attempts": 0,
         "claimed_owner": None,
     }
@@ -442,11 +614,78 @@ def run_daemon(cfg):
         state["pending_source"] = None
         if should_ignore_orientation(orient):
             return False
+        if modeless_lock_active():
+            state["pending_orient"] = orient
+            state["pending_source"] = GLib.timeout_add(
+                300, lambda: apply_now(state["pending_orient"], force=force)
+            )
+            return False
         new_t, _ = apply_transform(
             orient, cfg, force=force, last_transform=state["last_transform"]
         )
         state["last_transform"] = new_t
         return False
+
+    def reapply_after_reload():
+        state["reload_source"] = None
+        if modeless_lock_active():
+            state["reload_source"] = GLib.timeout_add(300, reapply_after_reload)
+            return False
+        target_t = state["last_transform"]
+        if target_t is not None:
+            _apply_transform_value(target_t, cfg, dry_run=False, last_transform=None)
+        else:
+            mon = get_internal_monitor(cfg.get("MONITOR_NAME", "DSI-1"))
+            if mon:
+                lw, _lh = logical_monitor_size(
+                    mon.get("width"), mon.get("height"), mon.get("scale", 2), mon.get("transform", 0)
+                )
+                sync_bar_layout_for_width(lw, cfg, dry_run=False)
+        return False
+
+    sock_obj = None
+    sock_buf = bytearray()
+    his = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    sock2_path = runtime_dir() / "hypr" / his / ".socket2.sock"
+    if his and sock2_path.exists():
+        try:
+            sock_obj = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock_obj.setblocking(False)
+            sock_obj.connect(str(sock2_path))
+
+            def on_hypr_event(_fd, cond):
+                if cond & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL):
+                    return False
+                try:
+                    chunk = sock_obj.recv(4096)
+                except BlockingIOError:
+                    return True
+                except OSError:
+                    return False
+                if not chunk:
+                    return False
+                sock_buf.extend(chunk)
+                while b"\n" in sock_buf:
+                    line_b, _, rest = sock_buf.partition(b"\n")
+                    sock_buf[:] = rest
+                    if line_b.startswith(b"configreloaded>>"):
+                        if state["reload_source"] is not None:
+                            GLib.source_remove(state["reload_source"])
+                        state["reload_source"] = GLib.timeout_add(300, reapply_after_reload)
+                return True
+
+            GLib.io_add_watch(
+                sock_obj.fileno(),
+                GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                on_hypr_event,
+            )
+        except OSError:
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except OSError:
+                    pass
+                sock_obj = None
 
     def schedule_orientation(orient):
         if should_ignore_orientation(orient):
@@ -526,6 +765,13 @@ def run_daemon(cfg):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, sig_handler)
 
     def startup_check():
+        mon = get_internal_monitor(cfg.get("MONITOR_NAME", "DSI-1"))
+        if mon:
+            state["last_transform"] = int(mon.get("transform", 0))
+            lw, _lh = logical_monitor_size(
+                mon.get("width"), mon.get("height"), mon.get("scale", 2), mon.get("transform", 0)
+            )
+            sync_bar_layout_for_width(lw, cfg, dry_run=False)
         owner = proxy.get_name_owner()
         if owner and state["claimed_owner"] != owner:
             claim_accelerometer(force_reclaim=False)
@@ -538,6 +784,14 @@ def run_daemon(cfg):
         loop.run()
     finally:
         cancel_claim_timers()
+        if state["reload_source"] is not None:
+            GLib.source_remove(state["reload_source"])
+            state["reload_source"] = None
+        if sock_obj is not None:
+            try:
+                sock_obj.close()
+            except OSError:
+                pass
         try:
             pf.unlink(missing_ok=True)
         except OSError:
