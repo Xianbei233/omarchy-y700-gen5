@@ -1,9 +1,9 @@
 # NOTICE
 
-本项目 `omarchy-y700-gen5`（默认 MIT 许可，见 [LICENSE](LICENSE)）在设计与实现中参考或复用了以下上游开源项目的思路、接口与工程规范：
+本项目 `omarchy-y700-gen5`（默认 MIT 许可，见 [LICENSE](LICENSE)）在设计与实现中参考、依赖或致谢以下上游开源项目与工具：
 
 1. **[joonhoekim/tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)**（MIT / GPL-3.0-or-later / GPL-2.0-only / BSD-3-Clause）
-   - 提供了 TB323FU（`baldur` / SM8850）主线内核（如 `kernel-t72`）、免解 BL（locked-BL `efisp` GBL）双系统引导方案、`tb323fu-platform`、`tb323fu-helperd` / `tb323fu-ctl`（`helper-v0.4.14`）、`back-to-android`、Arch rootfs 构建规范以及 `tools/install/distros/` 自定义发行版模块接口。
+   - 提供了 TB323FU（`baldur` / SM8850）主线内核（如 `kernel-t72`）、免解 BL（locked-BL `efisp` GBL）双系统引导方案、`tb323fu-platform`、`tb323fu-helperd` / `tb323fu-ctl`（`helper-v0.4.14`）、`AW882xx` 扬声器保护链、`back-to-android`、Arch rootfs 构建规范以及 `tools/install/distros/` 自定义发行版模块接口。
    - 本仓库不分发任何专有固件、内核镜像或设备授权文件。
 
 2. **[Raiden-MeixElysia/omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)**（GPL-2.0-only）
@@ -15,3 +15,15 @@
 
 4. **[omacom/omarchy](https://github.com/omacom/omarchy)**
    - Omarchy 4.6.2 `aarch64` 桌面发行版、Hyprland Lua 配置框架与 Quickshell 插件接口。
+
+5. **[fcitx/fcitx5](https://github.com/fcitx/fcitx5)**、**[fcitx/fcitx5-rime](https://github.com/fcitx/fcitx5-rime)**、**[rime/librime](https://github.com/rime/librime)**、**[amzxyz/rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)** 与 **[amzxyz/RIME-LMDG](https://github.com/amzxyz/RIME-LMDG)**
+   - 提供 Wayland `zwp_input_method_v2` 输入法框架、`VirtualKeyboard1` D-Bus 协议、Rime 引擎、万象拼音词库与 `.gram` 语法模型（均不随本仓分发）。
+
+6. **[wmww/gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell)** 与 **[atx/wtype](https://github.com/atx/wtype)**
+   - 为自研虚拟键盘 `tb323fu-fcitx5-osk` 提供 GTK4 `wlr-layer-shell` Overlay 层绑定以及 `zwp_virtual_keyboard_v1` 修饰键组合发送能力。
+
+7. **[hyprwm/Hyprland](https://github.com/hyprwm/Hyprland)**、**[hyprwm/hypridle](https://github.com/hyprwm/hypridle)**、**[quickshell-mirror/quickshell](https://github.com/quickshell-mirror/quickshell)** 与 **[Arch Linux ARM](https://archlinuxarm.org/)**
+   - 提供 Wayland 合成器、空闲守护进程、Quickshell 桌面框架与 `aarch64` 基础系统。
+
+8. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
+   - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。

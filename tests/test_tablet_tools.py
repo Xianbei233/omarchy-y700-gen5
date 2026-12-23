@@ -452,7 +452,7 @@ class TestCheckTabletPreflight(unittest.TestCase):
             fake_adb.write_text(
                 """#!/bin/sh
 case "$*" in
-  *"devices"*) printf 'List of devices attached\\nHA2FMRRH\\tdevice\\n' ;;
+  *"devices"*) printf 'List of devices attached\\nTB323FUTEST01\\tdevice\\n' ;;
   *"ro.product.model"*) echo 'TB323FU' ;;
   *"ro.build.display.id"*) echo 'ZUXOS_2.0.12.088_ST_260610' ;;
   *"ro.boot.slot_suffix"*) echo '_b' ;;
@@ -480,7 +480,7 @@ esac
             fake_adb.write_text(
                 """#!/bin/sh
 case "$*" in
-  *"devices"*) printf 'List of devices attached\\nHA2FMRRH\\tdevice\\n' ;;
+  *"devices"*) printf 'List of devices attached\\nTB323FUTEST01\\tdevice\\n' ;;
   *"ro.product.model"*) echo 'TB323FU' ;;
   *"ro.build.display.id"*) echo 'ZUXOS_2.0.12.088_ST_260610' ;;
   *"ro.boot.slot_suffix"*) echo '_a' ;;

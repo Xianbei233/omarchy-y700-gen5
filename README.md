@@ -2,15 +2,16 @@
 
 面向 **联想拯救者 Y700 第五代（TB323FU / SM8850 `kaanapali` / `baldur`）** 的 **Omarchy 4.6.2（Arch Linux ARM `aarch64` + Hyprland 0.57.2 + Quickshell）** 平板适配与 rootfs 构建项目。
 
-> **状态声明**：本项目为**纯本地开发仓库（尚无远端仓库）**。当前阶段已完成适配包、Quickshell 平板控制插件、rootfs 构建脚本、自定义 distro 模块、预检脚本与离线单元测试；**尚未在平板实机上完成构建与启动验证**。
+> **实机状态**：已在 **Lenovo Legion Y700 Gen 5（TB323FU，16 GB / 512 GB，SM8850 `kaanapali` / `baldur`）** 上与 Android 双系统并存于内部 UFS 实机验证（Omarchy 4.6.2 `aarch64`、Hyprland 0.57.2 + Quickshell、内核 `7.3.0-tb323fu-t72`）。
 
 ## 架构与上游分工
 
 | 层面 | 采用方案 | 说明 |
 | :--- | :--- | :--- |
-| 内核 / 硬件驱动 / 双系统引导 | **[tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)**（`kernel-t72` + `helper-v0.4.14`） | 免解 BL（`efisp` GBL）+ `boot_a`/`boot_b` + `PARTLABEL` 多系统引导；严禁照搬 `erhai` 的 `fastbootd`/AVB 三件套/`erhai-switch` |
+| 内核 / 硬件驱动 / 双系统引导 | **[tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)**（`kernel-t72` + `helper-v0.4.14`） | 免解 BL（`efisp` GBL）+ `boot_a`/`boot_b` + `PARTLABEL` 多系统引导；不复用 `erhai` 的 `fastbootd`、AVB 三件套或 `erhai-switch` |
 | 桌面环境 / 包装配 | **[omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)** 思路 + 官方 `omarchy-4.6.2-1` | `pkgs.omarchy.cn/stable/aarch64`、`arm-stable-mirror.omarchy.cn`、`zh-CN`/`cn` 预置、`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` |
 | 平板交互与细节 | **[Y700-Next](https://github.com/bobsixsixsix-boop/Y700-Next)** 实机经验 | 亮屏方向 `undefined` 过滤防抖、Chrome 触控与 Wayland IME 单命令包装、平板快捷控制中心（OSK、旋转锁、刷新率、性能、旁路充电、双击亮屏、手电筒、切回 Android） |
+| 触控虚拟键盘与中文输入 | 自研 `tb323fu-fcitx5-osk` + **[fcitx5](https://github.com/fcitx/fcitx5)** / **[fcitx5-rime](https://github.com/fcitx/fcitx5-rime)** | 原生 Wayland Overlay 键盘（GTK4 + `gtk4-layer-shell`），支持底部全宽 / 可拖动缩放悬浮小键盘、`wtype` 组合键与万象拼音（`rime-wanxiang`） |
 
 ## 与 OPPO Pad 4 Pro（`erhai`）的关键差异
 
@@ -23,33 +24,40 @@
 
 ```text
 ├── docs/
-│   ├── ADAPTATION.md                       # 硬件与桌面适配技术说明
-│   └── FLASHING.md                         # 安装、双系统与当前 _b 槽位注意事项
+│   ├── ADAPTATION.md                       # 硬件、输入法、电源与桌面适配技术说明
+│   └── FLASHING.md                         # 安装、双系统与 _a 槽位注意事项
 ├── packaging/
 │   ├── omarchy-desktop/source.json         # Omarchy 4.6.2 aarch64 软件源与包清单
-│   └── tb323fu-omarchy-support/            # 平板适配 Split/独立 Arch 包
+│   └── tb323fu-omarchy-support/            # 平板适配独立 Arch 包
 │       ├── PKGBUILD
 │       ├── tb323fu-omarchy-support.install
-│       └── tree/                           # 配置、Hyprland Lua、脚本、desktop、Quickshell 插件
+│       └── tree/
+│           ├── etc/                        # usb0 DHCP、NM unmanaged、hypridle、显示/Chrome 配置
+│           └── usr/
+│               ├── bin/                    # tb323fu-fcitx5-osk、自动旋转、刷新率、电源键、idle-action、Chrome 包装等
+│               ├── lib/systemd/system-sleep/ # tb323fu-resume-stamp 同步唤醒时间戳钩子
+│               └── share/                  # hypr-tablet.lua、.desktop、Quickshell 插件
 ├── tools/
 │   ├── build-support-pkg.sh                # 一键构建 tb323fu-omarchy-support .pkg.tar.zst
 │   ├── build-omarchy-rootfs.sh             # 构建 TB323FU Omarchy 4.6.2 aarch64 rootfs
 │   ├── check-tablet.sh                     # 宿主机与平板只读预检
 │   └── tb323fu-distro-omarchy.sh           # 供 tb323fu-linux install.sh 调用的自定义模块
 └── tests/
-    └── test_tablet_tools.py                # 离线单元测试（配置、脚本逻辑、冲突包检查）
+    └── test_tablet_tools.py                # 离线单元测试（配置、OSK、电源防抖、脚本逻辑、冲突包检查）
 ```
 
-## 平板操作特性
+## 已实机验证的平板适配特性
 
-- **`hypr-tablet.lua`**：默认 `scale = 2`、可调横屏 `transform`、将触控与手写笔输出绑定到 `DSI-1`；快捷键 `SUPER+SHIFT+K`（屏幕键盘）、`SUPER+SHIFT+R`（旋转锁）、`SUPER+SHIFT+F`（刷新率切换）。
-- **Quickshell 顶栏插件 `tb323fu.tablet-controls`**：一键切换屏幕键盘、旋转锁、刷新率、性能模式、旁路充电、双击亮屏、手电筒，以及二次确认切回 Android；未展开时不启动轮询定时器。
-- **自动旋转与屏幕键盘**：`tb323fu-hypr-autorotate` 订阅 `iio-sensor-proxy`（支持 `350 ms` 防抖与过滤唤醒瞬间 `undefined`）；`tb323fu-osk-watcher` 在插拔外接物理键盘时自动收起/恢复 `squeekboard`；可选 `tb323fu-touch-gestures`（需另装 `lisgd`）提供边缘/三指触控手势。
-- **Chrome 触控包装**：`/usr/bin/tb323fu-google-chrome` 注入 Wayland 原生、触控事件与 Wayland IME 参数，支持在 `/etc/tb323fu/chrome.conf` 按需启用 `FD_MESA_DEBUG=flush` 或 VA-API。
+- **原生 Wayland Overlay 虚拟键盘（`tb323fu-fcitx5-osk`）**：基于 GTK4 + `Gtk4LayerShell`（`Layer.OVERLAY` + `KeyboardMode.NONE` + `set_focusable(False)`），重新显示时自动置顶到 Omarchy 全屏 `omarchy-keyboard-panel` 上方，点击输入 Wi-Fi 密码不会误关弹窗。支持 **`浮` / `底`** 一键切换底部全宽与圆角悬浮小键盘（`⠿` 拖动、`−`/`+` 调节宽度 `340–860px`、自动切换紧凑/迷你密度，记忆至 `~/.config/tb323fu/osk.json`）。通过 Fcitx5 `VirtualKeyboard1` D-Bus 协议工作（配合 `waylandim.conf` 的 `PreferKeyEvent=False` 提交大写与符号，`Ctrl`/`Alt` 组合键通过 `wtype` 发送），内置 ABC / 符号 / Fn 三页与退格长按连发，支持 Fcitx5 拼音与 `fcitx5-rime`（含万象拼音 `rime-wanxiang` + `.gram` 语法模型）。
+- **Quickshell 顶栏插件 `tb323fu.tablet-controls`**：按需调用 `tb323fu-ctl --json status`（未展开时不启动轮询定时器），集成屏幕键盘开关、旋转锁、刷新率（`90 / 120 / 144 / 164 Hz`）、性能模式、相机背灯 `aw22127` 五档模式、旁路充电、双击亮屏（`spi0.0`）、手电筒（`white:flash`）、`tb323fu-settings` 快捷入口以及二次确认切回 Android。
+- **自动旋转（`tb323fu-hypr-autorotate`）**：适配 Hyprland 0.57.2 Lua IPC（`hyprctl eval`），实机确认四向映射（`normal=0`、`left-up=1`、`bottom-up=2`、`right-up=3`），支持唤醒瞬间 `undefined` 过滤、`350 ms` 防抖以及 `iio-sensor-proxy` 重启后自动重订阅；快捷键 `SUPER+SHIFT+R` 锁定方向。
+- **电源键与自动熄屏 / 休眠（`hypridle` + `tb323fu-idle-action` + `tb323fu-power-button` + `tb323fu-resume-stamp`）**：空闲 `120s` 调暗 → `180s` 关闭屏幕（DPMS off）→ `300s` 进入 `s2idle` 休眠，并实时尊重 Omarchy「禁止休眠（`stay-awake`）」开关及应用防休眠抑制器；短按电源键在熄屏与亮屏间切换，通过 `systemd-sleep` `post` 钩子 + `hypridle` `after_sleep_cmd` + 单调时钟三重防抖避免唤醒按键立刻再次熄屏。
+- **USB 网卡直连（`usb0`）**：通过 `systemd-networkd` 在 `192.168.7.2/24` 提供 DHCP（`EmitDNS=no`、`EmitRouter=no`，NetworkManager 设为 unmanaged），即插即用 SSH 维护与救援。
+- **`hypr-tablet.lua` 与 Chrome 触控包装**：默认 `scale = 2`、绑定触控与手写笔到 `DSI-1`；快捷键 `SUPER+SHIFT+K`（屏幕键盘）、`SUPER+SHIFT+R`（旋转锁）、`SUPER+SHIFT+F`（刷新率切换）；`/usr/bin/tb323fu-google-chrome` 注入 Wayland 原生、触控事件与 Wayland IME 参数，支持在 `/etc/tb323fu/chrome.conf` 按需开启 `FD_MESA_DEBUG=flush` 或 VA-API。
 
 ## 快速开始（本机构建与校验）
 
-> 当前用户的 shell 为 **fish**，以下命令采用 fish 兼容写法。
+> 以下命令采用 **fish** 兼容写法。
 
 ```fish
 # 1. 只读检查宿主机环境（连机检查时去掉 --host-only）
@@ -67,12 +75,25 @@ omarchy plugin validate packaging/tb323fu-omarchy-support/tree/usr/share/tb323fu
 
 实际制作 rootfs 与部署流程见 [docs/FLASHING.md](docs/FLASHING.md) 和 [docs/ADAPTATION.md](docs/ADAPTATION.md)。
 
-## 已知限制与待实机验证项
+## 已知限制与可选组件
 
-- **默认横屏 `transform` 值（`1` vs `3`）**：`1904×3040` 竖屏原生面板在 Linux 实机首次启动时需确认正向横屏对应 `1` 还是 `3`（修改 `/etc/tb323fu/tablet-display.conf` 即可，无需重编）。
-- **`hexagonrpcd`（传感器 DSP）**：Arch Linux ARM 官方仓库未打包，构建脚本支持通过 `--hexagonrpcd-from` 或 `--hexagonrpcd-deb` 注入 Debian arm64 产物；未注入时自动旋转将无法获取加速度计读数。
-- **当前平板活跃槽位为 `_b`**：上游 `tb323fu-linux` 的 `install.sh` 强制要求 Android 位于 `_a` 槽，详情与风险说明见 [docs/FLASHING.md](docs/FLASHING.md)。
-- **未实机验证**：rootfs 实际 chroot 安装、首启、Adreno 840 渲染（是否需要 `FD_MESA_DEBUG=flush`）、`lisgd` 触摸手势与 Quickshell 插件在 Wayland 下的视觉渲染均待实机验证。
+- **`hexagonrpcd`（传感器 DSP）**：Arch Linux ARM 官方仓库未打包，构建脚本支持通过 `--hexagonrpcd-from` 或 `--hexagonrpcd-deb` 注入 Debian arm64 产物；未注入时自动旋转无法获取加速度计读数。
+- **双系统 `_a` 槽位要求**：上游 `tb323fu-linux` 的 `install.sh` 要求 Android 位于 `_a` 槽，详见 [docs/FLASHING.md](docs/FLASHING.md)。
+- **万象拼音词库（可选）**：`source.json` 已包含 `fcitx5-rime`，万象词库（`rime-wanxiang` + `wanxiang-lts-zh-hans.gram`）与 Rime 用户配置需按个人方案在用户空间部署。
+- **触控手势（可选）**：`tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
+
+## 致谢（Acknowledgements）
+
+感谢以下开源项目与作者为本项目提供了内核、引导、桌面、输入法与平板交互基础：
+
+- **[joonhoekim/tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)** — TB323FU 主线 Linux 内核（`kernel-t72`）、免解 BL（`efisp` GBL）双系统引导、`tb323fu-platform`、`tb323fu-helperd` / `tb323fu-ctl`、`AW882xx` 扬声器保护链、`back-to-android` 与 Arch rootfs / 发行版安装器架构。
+- **[Raiden-MeixElysia/omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)** — Omarchy `aarch64` 镜像装配流水线、`zh-CN`/`cn` 预置、`greetd` 自动登录、无侵入 `hypr-tablet.lua` 及 Chrome Wayland 包装模式。
+- **[bobsixsixsix-boop/Y700-Next](https://github.com/bobsixsixsix-boop/Y700-Next)** — Y700 第五代实机 Linux 交互经验（`iio-sensor-proxy` 唤醒 `undefined` 方向防抖、Chrome 触控/IME 参数、平板快捷控制中心设计）。
+- **[omacom/omarchy](https://github.com/omacom/omarchy)** — Omarchy 4.6.2 `aarch64` 桌面发行版、Hyprland Lua 配置框架与 Quickshell 插件系统。
+- **[fcitx/fcitx5](https://github.com/fcitx/fcitx5)**、**[fcitx/fcitx5-rime](https://github.com/fcitx/fcitx5-rime)**、**[rime/librime](https://github.com/rime/librime)**、**[amzxyz/rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)** 与 **[amzxyz/RIME-LMDG](https://github.com/amzxyz/RIME-LMDG)** — Fcitx5 Wayland 输入法（`zwp_input_method_v2`）、`VirtualKeyboard1` D-Bus 协议、Rime 引擎以及万象拼音词库与语法模型。
+- **[wmww/gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell)** 与 **[atx/wtype](https://github.com/atx/wtype)** — 为 `tb323fu-fcitx5-osk` 提供 Wayland `wlr-layer-shell` Overlay 绑定与 `zwp_virtual_keyboard_v1` 组合键发送能力。
+- **[hyprwm/Hyprland](https://github.com/hyprwm/Hyprland)**、**[hyprwm/hypridle](https://github.com/hyprwm/hypridle)**、**[quickshell-mirror/quickshell](https://github.com/quickshell-mirror/quickshell)** 与 **[Arch Linux ARM](https://archlinuxarm.org/)** — Wayland 合成器、空闲守护进程、Shell 框架与 `aarch64` 基础系统。
+- **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox** — `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具。
 
 ## 许可
 

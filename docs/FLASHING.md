@@ -1,6 +1,6 @@
 # TB323FU 安装、双系统与风险说明
 
-> **本仓库当前仅完成项目构建与离线校验，以下刷机步骤尚未在本机平板上执行。任何写入分区的操作前，务必先完成完整 EDL 只读备份。**
+> **风险提示：任何写入分区的操作前，务必先完成完整 EDL 只读备份。本项目核心流程已在 TB323FU 实机验证，但不同出厂版本与分区布局仍存在变砖风险。**
 
 ## 一、关键前提与风险红线
 
@@ -12,14 +12,12 @@
 4. **只动 `boot_a` 跑 Linux**：不要改写 `recovery`、`dtbo`、`vbmeta`、`vendor_boot`、`super`。
 5. **务必保持 OTA 关闭**：OTA 会覆盖 `init_boot`（丢失 Root）并可能覆盖 `boot_b`（丢失切回 Android 的通道），或升到移除 `efisp` 的 A17 ABL。
 
-## 二、重要警告：当前平板活跃槽位为 `_b`
+## 二、重要警告：必须确认活跃槽位为 `_a`
 
-实机 LTBox 仪表盘显示你的平板当前活跃槽位为 **`_b`**。
-
-**而上游 `joonhoekim/tb323fu-linux` 的 `install.sh` 与 `back-to-android` 强依赖 Android 运行在 `_a` 槽**：
+**上游 `joonhoekim/tb323fu-linux` 的 `install.sh` 与 `back-to-android` 强依赖 Android 运行在 `_a` 槽**：
 - `tools/install/install.sh` 中 `step_tablet` 会直接校验 `[ "$slot" = _a ]`，若为 `_b` 会终止退出；
 - `android/back-to-android` 假定 `boot_a` 用于存放当前启动镜像、`boot_b` 用于存放 Android 原厂备份；
-- `docs/rooting.md` 指出设备采用 virtual A/B，`super` 中只保留 `_a` 系统分区（注：实机 `_b` 为当前活跃槽位，**动任何引导分区前必须在 LTBox / EDL 中核实 `boot_a`、`boot_b`、`super` 及 `ro.boot.slot_suffix` 的真实状态**）。
+- `docs/rooting.md` 指出设备采用 virtual A/B，`super` 中只保留 `_a` 系统分区（若实机当前活跃槽位为 `_b`，**动任何引导分区前必须在 LTBox / EDL 中核实 `boot_a`、`boot_b`、`super` 及 `ro.boot.slot_suffix` 的真实状态**）。
 
 `tools/check-tablet.sh` 已内置同样的 `_a` 槽位门禁：检测到 `_b` 时会明确告警并退出非零，绝不继续写入。在解决/确认槽位问题前，不要强行运行 `install.sh` 或向 `boot_a`/`boot_b` 写入任何镜像。
 
@@ -41,20 +39,20 @@
 4. **构建 Omarchy rootfs（两种方式二选一）**：
    - **方式 A（推荐，与 `tb323fu-linux` 双系统安装器无缝衔接）**：确认平板通过预检后，把自定义发行版模块传给 `tb323fu-linux/tools/install/install.sh`：
      ```fish
-     set -gx DISTRO /home/xianbei233/Work/omarchy-y700-gen5/tools/tb323fu-distro-omarchy.sh
-     set -gx OMARCHY_SUPPORT_PKG (ls /home/xianbei233/Work/omarchy-y700-gen5/build/pkgs/tb323fu-omarchy-support-*.pkg.tar.zst | tail -n 1)
+     set -gx DISTRO "$PWD/tools/tb323fu-distro-omarchy.sh"
+     set -gx OMARCHY_SUPPORT_PKG (ls "$PWD"/build/pkgs/tb323fu-omarchy-support-*.pkg.tar.zst | tail -n 1)
      /path/to/tb323fu-linux/tools/install/install.sh
      ```
    - **方式 B（单独构建 ext4 镜像或已挂载目录）**：
      ```fish
      sudo ./tools/build-omarchy-rootfs.sh \
        --target /mnt/omarchy-root \
-       --user xianbei233 \
+       --user <username> \
        --firmware-from /path/to/vendor-fw \
        --debs-from /path/to/helper-debs \
        --support-pkg (ls ./build/pkgs/tb323fu-omarchy-support-*.pkg.tar.zst | tail -n 1)
      ```
-     若构建环境无法直连 GitHub / Arch 源，可临时传入 `http_proxy=http://127.0.0.1:7897` 与 `https_proxy=http://127.0.0.1:7897`（仅作用于当前命令，不修改全局设置）。
+     若构建环境无法直连 GitHub / Arch 源，可临时传入 `http_proxy=<proxy-url>` 与 `https_proxy=<proxy-url>`（仅作用于当前命令，不修改全局设置）。
 
 ## 四、microSD 与内置 UFS 存储
 

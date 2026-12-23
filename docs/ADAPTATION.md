@@ -6,7 +6,8 @@
 
 - 依据 `tb323fu-linux` 的 `kernel/dts/baldur-display.dtsi` 与 `docs/hardware-status.md`，TB323FU 内屏 `DSI-1` 为 CSOT / Novatek NT36523 双 DSI 面板，**物理分辨率为 `1904×3040`（竖屏原生）**，Linux 下提供 `90 / 120 / 144 / 164 Hz` 刷新率（`165 Hz` 以 `164 Hz` 暴露以避免水平消隐欠载）。
 - 默认缩放设为 `scale = 2`（整数缩放），横屏逻辑分辨率为 `1520×952`，在 8.8 英寸屏幕上字号与触控点击区域适中；外接 USB-C DisplayPort / HDMI 显示器保持 Omarchy 默认自动缩放。
-- 由于物理方向是竖屏原生，横屏对应 Hyprland `transform` 的 `1`（90°）或 `3`（270°）。所有默认参数和方向映射集中放在 `/etc/tb323fu/tablet-display.conf` 中，实机首启若方向反了，只需修改该文件并重启 `tb323fu-hypr-autorotate` 或 Hyprland。
+- 由于物理方向是竖屏原生，横屏对应 Hyprland `transform` 的 `1`（90°）或 `3`（270°）。实机已验证四向映射：`ORIENT_NORMAL=0`、`ORIENT_LEFT_UP=1`、`ORIENT_BOTTOM_UP=2`、`ORIENT_RIGHT_UP=3`，全部集中放在 `/etc/tb323fu/tablet-display.conf` 中，无需重编即可调整。
+- 适配 Hyprland 0.57.2 Lua IPC，`tb323fu-hypr-autorotate` 与 `tb323fu-refresh-cycle` 统一通过 `hyprctl eval` 更新 `hl.monitor` / `hl.config`（`touchdevice` / `tablet`）；同时监听 `iio-sensor-proxy` 服务重现，重启后自动重新订阅加速度计。
 - 吸收 `Y700-Next/linux/display/rotsync` 的实机经验：`iio-sensor-proxy` 在熄屏唤醒瞬间可能先上报 `undefined` 方向。`tb323fu-hypr-autorotate` 会直接忽略 `undefined`，并对有效方向变更做 `350 ms` 防抖，避免亮屏瞬间画面乱转。
 - 触控（`NVTCapacitiveTouchScreen` / NT36536）与手写笔坐标在 `hypr-tablet.lua` 与每次旋转批处理中均显式绑定到 `DSI-1` 并同步 `transform`。
 
@@ -37,8 +38,14 @@
 ## 5. Hyprland Lua 与 Quickshell 平板交互
 
 - Omarchy 4.6.2 使用 Hyprland 0.57.2 Lua 配置，`tb323fu-omarchy-support` 通过在 `/etc/skel/.config/hypr/hyprland.lua` 与用户 `~/.config/hypr/hyprland.lua` 末尾追加 `dofile("/usr/share/tb323fu-omarchy/hypr-tablet.lua")` 无侵入挂载。
-- 平板控制中心以原生 Quickshell Bar Widget + `PopupCard` 实现（`tb323fu.tablet-controls`），未展开时不启动任何后台轮询定时器；全部底层控制通过 `tb323fu-ctl` 和本包脚本完成，不直接写入受保护 sysfs 节点。
-- 触摸屏屏幕键盘使用 Arch ARM 官方源提供的 `squeekboard`（`1.43.1-6`），由 `tb323fu-osk-watcher` 检测外接物理键盘插拔自动管理；手动开关优先级高于自动逻辑。
+- 平板控制中心以原生 Quickshell Bar Widget + `PopupCard` 实现（`tb323fu.tablet-controls`），未展开时不启动任何后台轮询定时器；全部底层控制通过 `tb323fu-ctl --json status` 和本包脚本完成，不直接写入受保护 sysfs 节点。包含相机背灯 `aw22127` 五档模式、旁路充电、双击亮屏、手电筒、刷新率、旋转锁、性能模式、`tb323fu-settings` 入口与二次确认切回 Android。
+- 触摸屏屏幕键盘采用自研原生 Wayland Overlay 键盘 `tb323fu-fcitx5-osk`（GTK4 + `gtk4-layer-shell`，`Layer.OVERLAY` + `KeyboardMode.NONE` + `set_focusable(False)`），重新显示时 unmap/re-present 以叠加在 Omarchy 全屏 `omarchy-keyboard-panel` 上方，不会在点击 Wi-Fi 密码框时误关弹窗。
+  - 支持 **`浮` / `底`** 切换底部全宽与圆角悬浮小键盘，悬浮模式支持 `⠿` 手柄拖拽移动、`−`/`+` 缩放（`340–860px`）、紧凑/迷你密度自适应与 `~/.config/tb323fu/osk.json` 持久化，并暴露 `org.tb323fu.Osk1` D-Bus 控制接口。
+  - 配合 `~/.config/fcitx5/conf/waylandim.conf` 的 `PreferKeyEvent=False`（使 `fcitx5` `waylandim` 经 `zwp_input_method_v2.commit_string()` 正确提交大写与符号），`Ctrl`/`Alt` 组合键通过 `wtype` 发送真实 Wayland 修饰键。
+  - 兼容 Fcitx5 拼音与 `fcitx5-rime`（含万象拼音 `rime-wanxiang` + `wanxiang-lts-zh-hans.gram`），候选词单次渲染上限 40 条以避免 ~200 条扁平列表造成卡顿。
+  - 由 `tb323fu-osk-watcher` 检测外接物理键盘插拔自动管理；手动开关优先级高于自动逻辑。
+- 空闲与电源键管理：`/etc/tb323fu/hypridle.conf` 经 `tb323fu-idle-action` 执行 `120s` 调暗 → `180s` DPMS 关屏 → `300s` `s2idle` 挂起，并尊重 Omarchy `stay-awake` 开关及应用防休眠抑制器；`XF86PowerOff` 经 `tb323fu-power-button` 绑定短按熄屏/唤醒，并由 `tb323fu-resume-stamp`（`systemd-sleep` `post` 钩子）、`tb323fu-idle-action post-resume` 与单调时钟构成三重唤醒防抖。
+- USB 网卡直连：`etc/systemd/network/70-tb323fu-usb0.network` 在 `usb0` 上运行 `192.168.7.2/24` DHCP（`EmitDNS=no`、`EmitRouter=no`），配合 `etc/NetworkManager/conf.d/tb323fu-usb0.conf` 避免 NetworkManager 抢管。
 - 可选边缘/三指手势通过 `tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
 - Chrome 包装器 `/usr/bin/tb323fu-google-chrome` 保持单命令 `Exec=` 形式，兼容 `omarchy-launch-browser` / `omarchy-launch-webapp` 解析；默认注入 Wayland 原生、触控与 Wayland IME 参数，Adreno 840 若出现局部花屏可在 `/etc/tb323fu/chrome.conf` 开启 `ENABLE_FD_FLUSH=1`。
 

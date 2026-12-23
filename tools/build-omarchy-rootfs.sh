@@ -9,7 +9,7 @@
 # Usage (must run as root):
 #   sudo ./tools/build-omarchy-rootfs.sh \
 #     --target /mnt/omarchy-root \
-#     --user xianbei233 \
+#     --user <username> \
 #     --firmware-from /path/to/vendor-fw \
 #     [--debs-from /path/to/helper-debs | --tb323fu-pkgs /path/to/arch-pkgs] \
 #     [--support-pkg /path/to/tb323fu-omarchy-support-*.pkg.tar.zst] \

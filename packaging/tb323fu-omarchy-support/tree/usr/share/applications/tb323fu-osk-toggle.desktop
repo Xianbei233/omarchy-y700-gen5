@@ -2,7 +2,7 @@
 Type=Application
 Name=屏幕键盘
 Name[en]=On-Screen Keyboard
-Comment=切换 TB323FU 屏幕键盘（squeekboard）
+Comment=切换 TB323FU 屏幕键盘（Fcitx5 Wayland Overlay）
 Exec=/usr/bin/tb323fu-osk-toggle
 Icon=input-keyboard
 Terminal=false

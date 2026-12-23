@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Custom distribution module for joonhoekim/tb323fu-linux tools/install/install.sh.
 # Usage:
-#   set -gx DISTRO /home/xianbei233/Work/omarchy-y700-gen5/tools/tb323fu-distro-omarchy.sh
+#   set -gx DISTRO /path/to/omarchy-y700-gen5/tools/tb323fu-distro-omarchy.sh
 #   /path/to/tb323fu-linux/tools/install/install.sh
 
 DISTRO_TITLE="Omarchy 4.6.2 (TB323FU Tablet)"
@@ -9,13 +9,13 @@ DISTRO_STATUS=custom
 DISTRO_MINUTES="15-35 min (Hyprland + Quickshell)"
 IMG_SIZE=28G
 
-OMARCHY_Y700_REPO="${OMARCHY_Y700_REPO:-/home/xianbei233/Work/omarchy-y700-gen5}"
+OMARCHY_Y700_REPO="${OMARCHY_Y700_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 distro_about() {
   cat <<'EOF2'
 Builds Omarchy 4.6.2 (Arch Linux ARM aarch64 + Hyprland 0.57.2 + Quickshell) for the
 TB323FU using official Omarchy aarch64 mirrors, tb323fu-linux platform/helper packages,
-and the tb323fu-omarchy-support tablet adaptation package (autorotate, squeekboard OSK,
+and the tb323fu-omarchy-support tablet adaptation package (autorotate, Wayland overlay Fcitx5 OSK,
 refresh rate cycle, Chrome wrapper, and Quickshell tablet controls widget).
 EOF2
 }
