@@ -60,7 +60,7 @@
   - **四指操作**：轻点（切换悬浮虚拟触控板）、下滑（关闭窗口）、上滑（全屏）、左右滑（移至相邻工作区）
 - **双指轻点右键与悬浮虚拟触控板（解决无鼠标 Hover / 精确操作）**：
   - `tb323fu-two-finger-rightclick`：被动读取触控屏（不抢占 `EVIOCGRAB`），按当前旋转角度变换坐标后注入绝对右键；自动跳过浏览器（保留原生双指右键）以及正在显示的虚拟键盘 / 触控板区域。
-  - `tb323fu-trackpad-injector` + `trackpad/shell.qml`（四指轻点 / 顶栏「虚拟触控板」/ `SUPER+SHIFT+T`）：通过 `/run/tb323fu-trackpad.sock`（`0600` + `SO_PEERCRED`）注入真实相对鼠标移动与滚动，支持 **单指移动触发 Hover**、单指轻点左键、双击按住拖选、双指滚动/右键、三指中键，底部自带「左键 / 拖住 / 右键 / 中键」按钮与右下角缩放手柄。
+  - `tb323fu-trackpad-injector` + `trackpad/shell.qml`（四指轻点 / 顶栏「虚拟触控板」/ `SUPER+SHIFT+T`）：打开期间通过 `EVIOCGRAB` + `tb323fu-touch-passthrough` 将触控板区域设为**真正的内核级桌面死区**（面板本身 `mask: Region {}` 仅作显示），板内触摸永不传给 Hyprland，彻底避免多次接力移动或点击按钮时指针被重置回触控板；关闭或断连时立即解除独占。通过 `/run/tb323fu-trackpad.sock`（`0600` + `SO_PEERCRED`）注入真实相对鼠标移动与滚动，支持 **单指接力移动触发 Hover**、单指轻点左键、双击按住拖选、双指滚动/右键、三指中键，底部自带「左键 / 拖住 / 右键 / 中键」按钮与右下角缩放手柄。
 - **自动旋转（`tb323fu-hypr-autorotate`）**：适配 Hyprland 0.57.2 Lua IPC（`hyprctl eval`），实机确认四向映射（`normal=0`、`left-up=1`、`bottom-up=2`、`right-up=3`），支持唤醒瞬间 `undefined` 过滤、`350 ms` 防抖、`iio-sensor-proxy 3.9` 启动竞态防卡死与自愈、通过 `fcntl.flock` 探测 `omarchy-monitor-modeless.lock` 恢复锁以及监听 `configreloaded` 自动恢复旋转方向；当竖屏逻辑宽度小于 `760px`（`PORTRAIT_COMPACT_BAR=1`）时自动将顶栏切换为精简布局防止模块重叠，切回横屏自动无损还原完整布局；快捷键 `SUPER+SHIFT+R` 锁定方向。
 - **电源键与自动熄屏 / 休眠（`hypridle` + `tb323fu-idle-action` + `tb323fu-power-button` + `tb323fu-resume-stamp`）**：空闲 `120s` 调暗 → `180s` 关闭屏幕（DPMS off）→ `300s` 进入 `s2idle` 休眠，并实时尊重 Omarchy「禁止休眠（`stay-awake`）」开关及应用防休眠抑制器；短按电源键在熄屏与亮屏间切换，通过 `systemd-sleep` `post` 钩子 + `hypridle` `after_sleep_cmd` + 单调时钟三重防抖避免唤醒按键立刻再次熄屏。
 - **USB 网卡直连（`usb0`）**：通过 `systemd-networkd` 在 `192.168.7.2/24` 提供 DHCP（`EmitDNS=no`、`EmitRouter=no`，NetworkManager 设为 unmanaged），即插即用 SSH 维护与救援。

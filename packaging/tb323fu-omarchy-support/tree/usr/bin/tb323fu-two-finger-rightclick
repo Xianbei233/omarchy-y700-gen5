@@ -194,6 +194,8 @@ def _touchscreens(evdev, e):
             dev = evdev.InputDevice(path)
         except OSError:
             continue
+        if str(dev.name).startswith("tb323fu-"):
+            continue
         caps = dev.capabilities().get(e.EV_ABS) or []
         if not any(code == e.ABS_MT_SLOT for code, _ in caps):
             continue

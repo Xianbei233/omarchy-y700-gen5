@@ -1,32 +1,50 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Relative-mouse + key uinput injector for the TB323FU floating virtual trackpad.
+"""Relative-mouse injector + evdev dead-zone bridge for the TB323FU virtual trackpad.
 
-Adapted from javon27/omarchy-surface-touch (trackpad/trackpad-injector.py).
-Runs as root (needs /dev/uinput), creates /run/tb323fu-trackpad.sock (mode 0600,
-chowned to session UID), and verifies every connecting client with SO_PEERCRED.
+When the virtual trackpad overlay is closed, no grab is held and touchscreen events
+flow straight to Hyprland untouched. When the overlay sends ``DEADZONE ...``, this
+daemon grabs the physical direct-input touchscreen (EVIOCGRAB), clones a 1:1
+``tb323fu-touch-passthrough`` virtual touchscreen for touches outside the pad, and
+consumes all touches inside the pad rectangle so Hyprland never warps/resets the
+cursor during multi-stroke relay movement or button taps.
 
-Protocol (newline-delimited UTF-8):
-  MOVE <dx> <dy>
-  SCROLL <dx> <dy>
-  CLICK left|right|middle
-  DOWN left|right|middle
-  UP left|right|middle
-  KEY esc|space
+Protocol (newline-delimited UTF-8 over /run/tb323fu-trackpad.sock, 0600 + SO_PEERCRED):
+  Client -> Daemon:
+    MOVE <dx> <dy>
+    SCROLL <dx> <dy>
+    CLICK left|right|middle
+    DOWN left|right|middle
+    UP left|right|middle
+    KEY esc|space
+    DEADZONE <x> <y> <w> <h> <stage_w> <stage_h> <transform>
+    DEADZONE_OFF
+  Daemon -> Active UI Client:
+    GEOM <x> <y> <w> <h>
+    HOLD 0|1
+    CLOSE
 """
 
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import threading
+import time
 
 SOCKET_PATH = os.environ.get("TB323FU_TRACKPAD_SOCK", "/run/tb323fu-trackpad.sock")
+PASSTHROUGH_NAME = "tb323fu-touch-passthrough"
 _UCRED = struct.Struct("3i")
 EX_CONFIG = 78
 
 VALID_BUTTONS = ("left", "right", "middle")
 VALID_KEYS = ("esc", "space")
+
+PAD_MIN_W = 240
+PAD_MIN_H = 180
+PAD_TOP_SAFE = 30
+PAD_EDGE_PAD = 8
 
 
 def log(msg):
@@ -58,6 +76,41 @@ def resolve_allowed_uids(env_uid=None, run_user_dir="/run/user", passwd_entries=
     return {0, 1000}
 
 
+def transform_touch_coords(u, v, transform):
+    """Map normalized raw touchscreen (u, v) in [0, 1] to rotated screen coords."""
+    u = max(0.0, min(1.0, float(u)))
+    v = max(0.0, min(1.0, float(v)))
+    t = int(transform or 0) % 4
+    if t == 1:
+        return (1.0 - v, u)
+    if t == 2:
+        return (1.0 - u, 1.0 - v)
+    if t == 3:
+        return (v, 1.0 - u)
+    return (u, v)
+
+
+def classify_pad_hit(sx, sy, pad_rect):
+    """Classify a logical screen touch coordinate against ``(x, y, w, h)`` pad rect."""
+    x, y, w, h = pad_rect
+    if w <= 0 or h <= 0 or sx < x or sx > x + w or sy < y or sy > y + h:
+        return "pass"
+    if sy <= y + 38:
+        if sx >= x + w - 42:
+            return "pad_close"
+        return "pad_drag"
+    if sy >= y + h - 46:
+        if sx >= x + w - 46:
+            return "pad_resize"
+        bar_left = x + 8
+        bar_right = x + w - 48
+        bar_w = max(1.0, bar_right - bar_left)
+        idx = int(((sx - bar_left) / bar_w) * 4)
+        idx = max(0, min(3, idx))
+        return ("pad_btn_left", "pad_btn_hold", "pad_btn_right", "pad_btn_middle")[idx]
+    return "pad_surface"
+
+
 def parse_injector_command(line):
     """Parse one protocol line into a normalized tuple, or None if invalid."""
     parts = str(line or "").strip().split()
@@ -73,13 +126,580 @@ def parse_injector_command(line):
         return (cmd, parts[1])
     if cmd == "KEY" and len(parts) == 2 and parts[1] in VALID_KEYS:
         return (cmd, parts[1])
+    if cmd == "DEADZONE" and len(parts) == 8:
+        try:
+            vals = [int(round(float(v))) for v in parts[1:]]
+        except ValueError:
+            return None
+        x, y, w, h, sw, sh, transform = vals
+        if w <= 0 or h <= 0 or sw <= 0 or sh <= 0:
+            return None
+        return ("DEADZONE", x, y, w, h, sw, sh, transform % 4)
+    if cmd == "DEADZONE_OFF" and len(parts) == 1:
+        return ("DEADZONE_OFF",)
     return None
+
+
+class DeadzoneController:
+    """Pure state machine splitting raw MT Protocol B frames into passthrough vs pad events."""
+
+    def __init__(
+        self,
+        *,
+        x_min=0,
+        x_max=19039,
+        y_min=0,
+        y_max=30399,
+        gain=2.2,
+        scroll_gain=3.0,
+        tap_max_s=0.25,
+        tap_max_move_px=12.0,
+        double_tap_window_s=0.30,
+        double_tap_max_dist_px=25.0,
+        on_move=None,
+        on_scroll=None,
+        on_click=None,
+        on_down=None,
+        on_up=None,
+        on_geom=None,
+        on_hold=None,
+        on_close=None,
+    ):
+        self.x_min = x_min
+        self.span_x = max(1, x_max - x_min)
+        self.y_min = y_min
+        self.span_y = max(1, y_max - y_min)
+        self.gain = gain
+        self.scroll_gain = scroll_gain
+        self.tap_max_s = tap_max_s
+        self.tap_max_move_px = tap_max_move_px
+        self.double_tap_window_s = double_tap_window_s
+        self.double_tap_max_dist_px = double_tap_max_dist_px
+
+        self.on_move = on_move or (lambda dx, dy: None)
+        self.on_scroll = on_scroll or (lambda dx, dy: None)
+        self.on_click = on_click or (lambda btn: None)
+        self.on_down = on_down or (lambda btn: None)
+        self.on_up = on_up or (lambda btn: None)
+        self.on_geom = on_geom or (lambda x, y, w, h: None)
+        self.on_hold = on_hold or (lambda active: None)
+        self.on_close = on_close or (lambda: None)
+
+        self.pad_rect = (0, 0, 0, 0)
+        self.stage_w = 0
+        self.stage_h = 0
+        self.transform = 0
+
+        self.slot_owner = {}
+        self.slot_meta = {}
+        self.active_pass_slots = set()
+
+        self.surface_slots = {}
+        self.surface_peak_fingers = 0
+        self.surface_any_moved = False
+        self.surface_start_ts = 0.0
+        self.surface_last_tap = None
+        self.surface_drag_select = False
+        self.move_rem_x = 0.0
+        self.move_rem_y = 0.0
+        self.scroll_rem_x = 0.0
+        self.scroll_rem_y = 0.0
+
+        self.left_held = False
+        self.control_slot = None
+        self.control_kind = None
+        self.control_start = None
+        self.control_orig = None
+
+    def set_geometry(self, x, y, w, h, stage_w, stage_h, transform):
+        self.pad_rect = (int(x), int(y), int(w), int(h))
+        self.stage_w = int(stage_w)
+        self.stage_h = int(stage_h)
+        self.transform = int(transform) % 4
+
+    def release_all_held(self):
+        if self.left_held or self.surface_drag_select:
+            self.left_held = False
+            self.surface_drag_select = False
+            self.on_up("left")
+            self.on_hold(False)
+
+    def _to_screen(self, raw_x, raw_y):
+        u = (raw_x - self.x_min) / self.span_x
+        v = (raw_y - self.y_min) / self.span_y
+        su, sv = transform_touch_coords(u, v, self.transform)
+        return (su * self.stage_w, sv * self.stage_h)
+
+    def process_frame(self, slot_updates, now=None):
+        """Process one SYN_REPORT batch of ``{slot: dict}`` updates.
+
+        Each dict may contain ``tracking_id``, ``x``, ``y``, ``major``, ``pressure``.
+        Returns ``(pass_updates, btn_touch)`` where ``pass_updates`` is a list of
+        ``(slot, data_dict)`` for the passthrough device and ``btn_touch`` is ``0|1|None``
+        when ``BTN_TOUCH`` should change.
+        """
+        if now is None:
+            now = time.monotonic()
+
+        prev_pass_count = len(self.active_pass_slots)
+        pass_updates = []
+        surface_down_events = []
+        surface_move_slots = []
+        surface_up_slots = []
+
+        for slot, upd in slot_updates.items():
+            meta = self.slot_meta.setdefault(
+                slot,
+                {"tracking_id": -1, "x": None, "y": None, "major": None, "pressure": None},
+            )
+            tid = upd.get("tracking_id")
+            if "x" in upd:
+                meta["x"] = upd["x"]
+            if "y" in upd:
+                meta["y"] = upd["y"]
+            if "major" in upd:
+                meta["major"] = upd["major"]
+            if "pressure" in upd:
+                meta["pressure"] = upd["pressure"]
+
+            if tid == -1:
+                owner = self.slot_owner.pop(slot, None)
+                meta["tracking_id"] = -1
+                if owner == "pass":
+                    self.active_pass_slots.discard(slot)
+                    pass_updates.append((slot, {"tracking_id": -1}))
+                elif owner == "pad_surface":
+                    surface_up_slots.append(slot)
+                elif owner and owner.startswith("pad_") and slot == self.control_slot:
+                    self._finish_control(now, meta)
+                continue
+
+            if tid is not None and tid >= 0:
+                meta["tracking_id"] = tid
+
+            owner = self.slot_owner.get(slot)
+            if owner is None and meta["tracking_id"] >= 0 and meta["x"] is not None and meta["y"] is not None:
+                sx, sy = self._to_screen(meta["x"], meta["y"])
+                owner = classify_pad_hit(sx, sy, self.pad_rect)
+                self.slot_owner[slot] = owner
+                if owner == "pass":
+                    self.active_pass_slots.add(slot)
+                    pass_data = {"tracking_id": meta["tracking_id"], "x": meta["x"], "y": meta["y"]}
+                    if meta["major"] is not None:
+                        pass_data["major"] = meta["major"]
+                    if meta["pressure"] is not None:
+                        pass_data["pressure"] = meta["pressure"]
+                    pass_updates.append((slot, pass_data))
+                elif owner == "pad_surface":
+                    surface_down_events.append((slot, sx, sy))
+                elif self.control_slot is None:
+                    self.control_slot = slot
+                    self.control_kind = owner
+                    self.control_start = (sx, sy)
+                    self.control_orig = self.pad_rect
+                continue
+
+            if owner == "pass":
+                p_upd = {}
+                for k in ("x", "y", "major", "pressure"):
+                    if k in upd:
+                        p_upd[k] = upd[k]
+                if p_upd:
+                    pass_updates.append((slot, p_upd))
+            elif owner == "pad_surface" and meta["x"] is not None and meta["y"] is not None:
+                sx, sy = self._to_screen(meta["x"], meta["y"])
+                surface_move_slots.append((slot, sx, sy))
+            elif owner and owner.startswith("pad_") and slot == self.control_slot:
+                if meta["x"] is not None and meta["y"] is not None:
+                    sx, sy = self._to_screen(meta["x"], meta["y"])
+                    self._update_control(sx, sy)
+
+        # Apply surface transitions in order: down -> move -> up
+        for slot, sx, sy in surface_down_events:
+            was_empty = len(self.surface_slots) == 0
+            self.surface_slots[slot] = {
+                "start_x": sx,
+                "start_y": sy,
+                "last_x": sx,
+                "last_y": sy,
+            }
+            if was_empty:
+                self.surface_peak_fingers = 1
+                self.surface_any_moved = False
+                self.surface_start_ts = now
+                self.surface_drag_select = False
+                self.move_rem_x = 0.0
+                self.move_rem_y = 0.0
+                self.scroll_rem_x = 0.0
+                self.scroll_rem_y = 0.0
+                if self.surface_last_tap is not None:
+                    lt_ts, lt_x, lt_y = self.surface_last_tap
+                    if (
+                        (now - lt_ts) <= self.double_tap_window_s
+                        and (abs(sx - lt_x) + abs(sy - lt_y)) <= self.double_tap_max_dist_px
+                    ):
+                        self.surface_drag_select = True
+                        self.surface_last_tap = None
+                        if not self.left_held:
+                            self.on_down("left")
+            else:
+                self.surface_peak_fingers = max(self.surface_peak_fingers, len(self.surface_slots))
+
+        if surface_move_slots:
+            if len(self.surface_slots) == 1:
+                slot, sx, sy = surface_move_slots[-1]
+                st = self.surface_slots.get(slot)
+                if st is not None:
+                    dx = sx - st["last_x"]
+                    dy = sy - st["last_y"]
+                    st["last_x"] = sx
+                    st["last_y"] = sy
+                    if (abs(sx - st["start_x"]) + abs(sy - st["start_y"])) > self.tap_max_move_px:
+                        self.surface_any_moved = True
+                    vx = self.move_rem_x + dx * self.gain
+                    vy = self.move_rem_y + dy * self.gain
+                    ix = int(round(vx))
+                    iy = int(round(vy))
+                    self.move_rem_x = vx - ix
+                    self.move_rem_y = vy - iy
+                    if ix != 0 or iy != 0:
+                        self.on_move(ix, iy)
+            elif len(self.surface_slots) == 2:
+                total_dx = 0.0
+                total_dy = 0.0
+                counted = 0
+                for slot, sx, sy in surface_move_slots:
+                    st = self.surface_slots.get(slot)
+                    if st is None:
+                        continue
+                    total_dx += sx - st["last_x"]
+                    total_dy += sy - st["last_y"]
+                    st["last_x"] = sx
+                    st["last_y"] = sy
+                    counted += 1
+                    if (abs(sx - st["start_x"]) + abs(sy - st["start_y"])) > self.tap_max_move_px:
+                        self.surface_any_moved = True
+                if counted > 0:
+                    vx = self.scroll_rem_x + (total_dx / counted) * self.scroll_gain
+                    vy = self.scroll_rem_y + (total_dy / counted) * self.scroll_gain
+                    ix = int(round(vx))
+                    iy = int(round(vy))
+                    self.scroll_rem_x = vx - ix
+                    self.scroll_rem_y = vy - iy
+                    if ix != 0 or iy != 0:
+                        self.on_scroll(ix, iy)
+
+        for slot in surface_up_slots:
+            tapped = self.surface_slots.pop(slot, None)
+            if len(self.surface_slots) == 0:
+                if self.surface_drag_select:
+                    self.surface_drag_select = False
+                    if not self.left_held:
+                        self.on_up("left")
+                elif (now - self.surface_start_ts) <= self.tap_max_s and not self.surface_any_moved:
+                    if self.surface_peak_fingers == 1:
+                        self.on_click("left")
+                        if tapped is not None:
+                            self.surface_last_tap = (now, tapped["start_x"], tapped["start_y"])
+                    elif self.surface_peak_fingers == 2:
+                        self.on_click("right")
+                        self.surface_last_tap = None
+                    elif self.surface_peak_fingers == 3:
+                        self.on_click("middle")
+                        self.surface_last_tap = None
+                else:
+                    self.surface_last_tap = None
+
+        btn_touch = None
+        new_pass_count = len(self.active_pass_slots)
+        if prev_pass_count == 0 and new_pass_count > 0:
+            btn_touch = 1
+        elif prev_pass_count > 0 and new_pass_count == 0:
+            btn_touch = 0
+
+        return (pass_updates, btn_touch)
+
+    def _update_control(self, sx, sy):
+        if self.control_kind not in ("pad_drag", "pad_resize") or not self.control_start or not self.control_orig:
+            return
+        start_x, start_y = self.control_start
+        ox, oy, ow, oh = self.control_orig
+        dx = sx - start_x
+        dy = sy - start_y
+        if self.control_kind == "pad_drag":
+            max_x = max(PAD_EDGE_PAD, self.stage_w - ow - PAD_EDGE_PAD) if self.stage_w > 0 else int(round(ox + dx))
+            max_y = max(PAD_TOP_SAFE, self.stage_h - oh - PAD_EDGE_PAD) if self.stage_h > 0 else int(round(oy + dy))
+            nx = max(PAD_EDGE_PAD, min(int(round(ox + dx)), max_x))
+            ny = max(PAD_TOP_SAFE, min(int(round(oy + dy)), max_y))
+            if (nx, ny, ow, oh) != self.pad_rect:
+                self.pad_rect = (nx, ny, ow, oh)
+                self.on_geom(nx, ny, ow, oh)
+        elif self.control_kind == "pad_resize":
+            max_w = max(PAD_MIN_W, self.stage_w - ox - PAD_EDGE_PAD) if self.stage_w > 0 else int(round(ow + dx))
+            max_h = max(PAD_MIN_H, self.stage_h - oy - PAD_EDGE_PAD) if self.stage_h > 0 else int(round(oh + dy))
+            nw = max(PAD_MIN_W, min(int(round(ow + dx)), max_w))
+            nh = max(PAD_MIN_H, min(int(round(oh + dy)), max_h))
+            if (ox, oy, nw, nh) != self.pad_rect:
+                self.pad_rect = (ox, oy, nw, nh)
+                self.on_geom(ox, oy, nw, nh)
+
+    def _finish_control(self, _now, meta):
+        kind = self.control_kind
+        start = self.control_start
+        self.control_slot = None
+        self.control_kind = None
+        self.control_start = None
+        self.control_orig = None
+        if kind in ("pad_drag", "pad_resize") or start is None:
+            return
+        if meta["x"] is not None and meta["y"] is not None:
+            ex, ey = self._to_screen(meta["x"], meta["y"])
+            if abs(ex - start[0]) + abs(ey - start[1]) > 36.0:
+                return
+        if kind == "pad_btn_left":
+            self.on_click("left")
+        elif kind == "pad_btn_right":
+            self.on_click("right")
+        elif kind == "pad_btn_middle":
+            self.on_click("middle")
+        elif kind == "pad_btn_hold":
+            self.left_held = not self.left_held
+            if self.left_held:
+                self.on_down("left")
+            else:
+                self.on_up("left")
+            self.on_hold(self.left_held)
+        elif kind == "pad_close":
+            self.release_all_held()
+            self.on_close()
 
 
 def peer_uid(conn):
     creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
     _pid, uid, _gid = _UCRED.unpack(creds)
     return uid
+
+
+def _find_physical_touchscreen(evdev, e):
+    override = os.environ.get("TOUCH_DEVICE_NAME")
+    candidates = []
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == PASSTHROUGH_NAME or str(dev.name).startswith("tb323fu-"):
+            continue
+        if override and dev.name == override:
+            return dev
+        caps = dev.capabilities().get(e.EV_ABS) or []
+        if not any(code == e.ABS_MT_SLOT for code, _ in caps):
+            continue
+        try:
+            if e.INPUT_PROP_DIRECT not in dev.input_props():
+                continue
+        except Exception:
+            pass
+        candidates.append(dev)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+class DeadzoneTouchBridge:
+    """Manages grabbing the physical touchscreen and forwarding passthrough events."""
+
+    def __init__(self, emit_mouse, send_ui):
+        self.emit_mouse = emit_mouse
+        self.send_ui = send_ui
+        self._lock = threading.Lock()
+        self._owner_conn = None
+        self._thread = None
+        self._stop_evt = threading.Event()
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._ctrl = None
+        self._pending_geom = None
+
+    def _wake(self):
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
+
+    def _drain_wake(self):
+        try:
+            while os.read(self._wake_r, 64):
+                pass
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    def enable_or_update(self, conn, x, y, w, h, sw, sh, transform):
+        with self._lock:
+            self._owner_conn = conn
+            self._pending_geom = (x, y, w, h, sw, sh, transform)
+            if self._ctrl is not None:
+                self._ctrl.set_geometry(x, y, w, h, sw, sh, transform)
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_evt.clear()
+            self._drain_wake()
+            self._thread = threading.Thread(target=self._run_grab_loop, daemon=True)
+            self._thread.start()
+
+    def disable(self, conn=None):
+        thread = None
+        ctrl = None
+        with self._lock:
+            if conn is not None and self._owner_conn is not None and conn is not self._owner_conn:
+                return
+            self._owner_conn = None
+            ctrl = self._ctrl
+            thread = self._thread
+            self._stop_evt.set()
+            self._wake()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if ctrl is not None:
+            ctrl.release_all_held()
+        with self._lock:
+            self._thread = None
+            self._ctrl = None
+
+    def _run_grab_loop(self):
+        import evdev
+        from evdev import AbsInfo, UInput, ecodes as e
+
+        dev = None
+        pt_ui = None
+        try:
+            dev = _find_physical_touchscreen(evdev, e)
+            if dev is None:
+                log("deadzone: physical direct-input touchscreen not found")
+                return
+            caps = dev.capabilities()
+            abs_caps = dict(caps.get(e.EV_ABS) or [])
+            if e.ABS_MT_POSITION_X not in abs_caps or e.ABS_MT_POSITION_Y not in abs_caps:
+                log("deadzone: touchscreen missing ABS_MT_POSITION_X/Y")
+                return
+            x_info = abs_caps[e.ABS_MT_POSITION_X]
+            y_info = abs_caps[e.ABS_MT_POSITION_Y]
+
+            pt_abs = []
+            for code in (
+                e.ABS_MT_SLOT,
+                e.ABS_MT_TOUCH_MAJOR,
+                e.ABS_MT_POSITION_X,
+                e.ABS_MT_POSITION_Y,
+                e.ABS_MT_TRACKING_ID,
+                e.ABS_MT_PRESSURE,
+            ):
+                if code in abs_caps:
+                    ai = abs_caps[code]
+                    pt_abs.append(
+                        (
+                            code,
+                            AbsInfo(
+                                value=0,
+                                min=ai.min,
+                                max=ai.max,
+                                fuzz=ai.fuzz,
+                                flat=ai.flat,
+                                resolution=ai.resolution,
+                            ),
+                        )
+                    )
+
+            pt_ui = UInput(
+                {e.EV_KEY: [e.BTN_TOUCH], e.EV_ABS: pt_abs},
+                name=PASSTHROUGH_NAME,
+                input_props=[e.INPUT_PROP_DIRECT],
+            )
+            dev.grab()
+            log(f"deadzone enabled: grabbed {dev.path} ({dev.name}) -> {PASSTHROUGH_NAME}")
+
+            ctrl = DeadzoneController(
+                x_min=x_info.min,
+                x_max=x_info.max,
+                y_min=y_info.min,
+                y_max=y_info.max,
+                on_move=lambda dx, dy: self.emit_mouse("MOVE", dx, dy),
+                on_scroll=lambda dx, dy: self.emit_mouse("SCROLL", dx, dy),
+                on_click=lambda btn: self.emit_mouse("CLICK", btn),
+                on_down=lambda btn: self.emit_mouse("DOWN", btn),
+                on_up=lambda btn: self.emit_mouse("UP", btn),
+                on_geom=lambda gx, gy, gw, gh: self.send_ui(f"GEOM {gx} {gy} {gw} {gh}\n"),
+                on_hold=lambda active: self.send_ui(f"HOLD {1 if active else 0}\n"),
+                on_close=lambda: self.send_ui("CLOSE\n"),
+            )
+            with self._lock:
+                if self._pending_geom is not None:
+                    ctrl.set_geometry(*self._pending_geom)
+                self._ctrl = ctrl
+
+            cur_slot = 0
+            pending_slots = {}
+            while not self._stop_evt.is_set():
+                rlist, _, _ = select.select([dev.fd, self._wake_r], [], [], 1.0)
+                if self._stop_evt.is_set() or self._wake_r in rlist:
+                    break
+                if dev.fd not in rlist:
+                    continue
+                for ev in dev.read():
+                    if ev.type == e.EV_ABS:
+                        if ev.code == e.ABS_MT_SLOT:
+                            cur_slot = ev.value
+                        elif ev.code == e.ABS_MT_TRACKING_ID:
+                            pending_slots.setdefault(cur_slot, {})["tracking_id"] = ev.value
+                        elif ev.code == e.ABS_MT_POSITION_X:
+                            pending_slots.setdefault(cur_slot, {})["x"] = ev.value
+                        elif ev.code == e.ABS_MT_POSITION_Y:
+                            pending_slots.setdefault(cur_slot, {})["y"] = ev.value
+                        elif ev.code == e.ABS_MT_TOUCH_MAJOR:
+                            pending_slots.setdefault(cur_slot, {})["major"] = ev.value
+                        elif ev.code == e.ABS_MT_PRESSURE:
+                            pending_slots.setdefault(cur_slot, {})["pressure"] = ev.value
+                    elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                        if not pending_slots:
+                            continue
+                        batch = pending_slots
+                        pending_slots = {}
+                        pass_updates, btn_touch = ctrl.process_frame(batch)
+                        if pass_updates or btn_touch is not None:
+                            for slot, p_data in pass_updates:
+                                pt_ui.write(e.EV_ABS, e.ABS_MT_SLOT, slot)
+                                if "tracking_id" in p_data:
+                                    pt_ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, p_data["tracking_id"])
+                                if "x" in p_data:
+                                    pt_ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, p_data["x"])
+                                if "y" in p_data:
+                                    pt_ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, p_data["y"])
+                                if "major" in p_data:
+                                    pt_ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MAJOR, p_data["major"])
+                                if "pressure" in p_data:
+                                    pt_ui.write(e.EV_ABS, e.ABS_MT_PRESSURE, p_data["pressure"])
+                            if btn_touch is not None:
+                                pt_ui.write(e.EV_KEY, e.BTN_TOUCH, btn_touch)
+                            pt_ui.syn()
+        except Exception as exc:
+            log(f"deadzone error: {exc}")
+        finally:
+            if dev is not None:
+                try:
+                    dev.ungrab()
+                except OSError:
+                    pass
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+            if pt_ui is not None:
+                try:
+                    pt_ui.close()
+                except OSError:
+                    pass
+            log("deadzone disabled: ungrabbed physical touchscreen")
 
 
 def main():
@@ -104,6 +724,64 @@ def main():
     )
     ui_lock = threading.Lock()
     scroll_accum = {"v": 0.0, "h": 0.0}
+    ui_conn_lock = threading.Lock()
+    active_ui_conn = [None]
+
+    def send_ui(text):
+        with ui_conn_lock:
+            conn = active_ui_conn[0]
+        if conn is None:
+            return
+        try:
+            conn.sendall(text.encode("utf-8"))
+        except OSError:
+            pass
+
+    def emit_mouse(cmd, *args):
+        with ui_lock:
+            if cmd == "MOVE":
+                dx, dy = args
+                ui.write(e.EV_REL, e.REL_X, int(dx))
+                ui.write(e.EV_REL, e.REL_Y, int(dy))
+                ui.syn()
+            elif cmd == "SCROLL":
+                dx, dy = args
+                if dy != 0:
+                    ui.write(e.EV_REL, e.REL_WHEEL_HI_RES, int(dy))
+                    scroll_accum["v"] += dy
+                    while abs(scroll_accum["v"]) >= 120:
+                        step = 1 if scroll_accum["v"] > 0 else -1
+                        ui.write(e.EV_REL, e.REL_WHEEL, step)
+                        scroll_accum["v"] -= step * 120
+                if dx != 0:
+                    hdx = -int(dx)
+                    ui.write(e.EV_REL, e.REL_HWHEEL_HI_RES, hdx)
+                    scroll_accum["h"] += hdx
+                    while abs(scroll_accum["h"]) >= 120:
+                        step = 1 if scroll_accum["h"] > 0 else -1
+                        ui.write(e.EV_REL, e.REL_HWHEEL, step)
+                        scroll_accum["h"] -= step * 120
+                ui.syn()
+            elif cmd == "CLICK":
+                btn = buttons[args[0]]
+                ui.write(e.EV_KEY, btn, 1)
+                ui.syn()
+                ui.write(e.EV_KEY, btn, 0)
+                ui.syn()
+            elif cmd == "DOWN":
+                ui.write(e.EV_KEY, buttons[args[0]], 1)
+                ui.syn()
+            elif cmd == "UP":
+                ui.write(e.EV_KEY, buttons[args[0]], 0)
+                ui.syn()
+            elif cmd == "KEY":
+                key = keys[args[0]]
+                ui.write(e.EV_KEY, key, 1)
+                ui.syn()
+                ui.write(e.EV_KEY, key, 0)
+                ui.syn()
+
+    bridge = DeadzoneTouchBridge(emit_mouse, send_ui)
 
     uids = resolve_allowed_uids()
     session_uid = max(uids)
@@ -123,58 +801,27 @@ def main():
     srv.listen(5)
     log(f"listening on {sock_path} for uids {sorted(uids)}")
 
-    def handle_command(line):
+    def handle_command(conn, line):
         parsed = parse_injector_command(line)
         if parsed is None:
             log(f"ignored invalid command: {line!r}")
             return
         cmd = parsed[0]
-        with ui_lock:
-            if cmd == "MOVE":
-                _c, dx, dy = parsed
-                ui.write(e.EV_REL, e.REL_X, dx)
-                ui.write(e.EV_REL, e.REL_Y, dy)
-                ui.syn()
-            elif cmd == "SCROLL":
-                _c, dx, dy = parsed
-                if dy != 0:
-                    ui.write(e.EV_REL, e.REL_WHEEL_HI_RES, dy)
-                    scroll_accum["v"] += dy
-                    while abs(scroll_accum["v"]) >= 120:
-                        step = 1 if scroll_accum["v"] > 0 else -1
-                        ui.write(e.EV_REL, e.REL_WHEEL, step)
-                        scroll_accum["v"] -= step * 120
-                if dx != 0:
-                    # evdev REL_HWHEEL sign is inverted relative to REL_WHEEL.
-                    hdx = -dx
-                    ui.write(e.EV_REL, e.REL_HWHEEL_HI_RES, hdx)
-                    scroll_accum["h"] += hdx
-                    while abs(scroll_accum["h"]) >= 120:
-                        step = 1 if scroll_accum["h"] > 0 else -1
-                        ui.write(e.EV_REL, e.REL_HWHEEL, step)
-                        scroll_accum["h"] -= step * 120
-                ui.syn()
-            elif cmd == "CLICK":
-                btn = buttons[parsed[1]]
-                ui.write(e.EV_KEY, btn, 1)
-                ui.syn()
-                ui.write(e.EV_KEY, btn, 0)
-                ui.syn()
-            elif cmd == "DOWN":
-                ui.write(e.EV_KEY, buttons[parsed[1]], 1)
-                ui.syn()
-            elif cmd == "UP":
-                ui.write(e.EV_KEY, buttons[parsed[1]], 0)
-                ui.syn()
-            elif cmd == "KEY":
-                key = keys[parsed[1]]
-                ui.write(e.EV_KEY, key, 1)
-                ui.syn()
-                ui.write(e.EV_KEY, key, 0)
-                ui.syn()
+        if cmd == "DEADZONE":
+            with ui_conn_lock:
+                active_ui_conn[0] = conn
+            bridge.enable_or_update(conn, *parsed[1:])
+        elif cmd == "DEADZONE_OFF":
+            bridge.disable(conn)
+            with ui_conn_lock:
+                if active_ui_conn[0] is conn:
+                    active_ui_conn[0] = None
+        else:
+            emit_mouse(*parsed)
 
     def handle_client(conn):
         buf = b""
+        owned_deadzone = False
         try:
             with conn:
                 while True:
@@ -184,12 +831,21 @@ def main():
                     buf += chunk
                     while b"\n" in buf:
                         raw_line, buf = buf.split(b"\n", 1)
+                        text = raw_line.decode("utf-8", "ignore")
+                        if text.strip().startswith("DEADZONE "):
+                            owned_deadzone = True
                         try:
-                            handle_command(raw_line.decode("utf-8", "ignore"))
+                            handle_command(conn, text)
                         except Exception as exc:
                             log(f"command error: {exc}")
         except Exception as exc:
             log(f"connection error: {exc}")
+        finally:
+            if owned_deadzone:
+                bridge.disable(conn)
+                with ui_conn_lock:
+                    if active_ui_conn[0] is conn:
+                        active_ui_conn[0] = None
 
     while True:
         conn, _ = srv.accept()

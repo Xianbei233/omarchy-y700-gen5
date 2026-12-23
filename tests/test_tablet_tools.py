@@ -704,13 +704,124 @@ class TestTrackpadAndRightClick(unittest.TestCase):
         self.assertEqual(self.tp.parse_injector_command("DOWN left"), ("DOWN", "left"))
         self.assertEqual(self.tp.parse_injector_command("UP left"), ("UP", "left"))
         self.assertEqual(self.tp.parse_injector_command("KEY esc"), ("KEY", "esc"))
-        for bad in ("", "MOVE 1", "MOVE a b", "CLICK bogus", "KEY rm"):
+        self.assertEqual(
+            self.tp.parse_injector_command("DEADZONE 120 160 380 240 1520 952 1"),
+            ("DEADZONE", 120, 160, 380, 240, 1520, 952, 1),
+        )
+        self.assertEqual(self.tp.parse_injector_command("DEADZONE_OFF"), ("DEADZONE_OFF",))
+        for bad in ("", "MOVE 1", "MOVE a b", "CLICK bogus", "KEY rm", "DEADZONE 1 2 0 4 100 100 0"):
             self.assertIsNone(self.tp.parse_injector_command(bad))
 
         self.assertEqual(self.tp.resolve_allowed_uids(env_uid="1001"), {0, 1001})
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "1002").mkdir()
             self.assertEqual(self.tp.resolve_allowed_uids(env_uid="", run_user_dir=tmp), {0, 1002})
+
+    def test_deadzone_hit_classification_and_relay_controller(self):
+        pad = (100, 100, 400, 240)
+        self.assertEqual(self.tp.classify_pad_hit(50, 50, pad), "pass")
+        self.assertEqual(self.tp.classify_pad_hit(200, 115, pad), "pad_drag")
+        self.assertEqual(self.tp.classify_pad_hit(485, 115, pad), "pad_close")
+        self.assertEqual(self.tp.classify_pad_hit(485, 325, pad), "pad_resize")
+        self.assertEqual(self.tp.classify_pad_hit(140, 320, pad), "pad_btn_left")
+        self.assertEqual(self.tp.classify_pad_hit(230, 320, pad), "pad_btn_hold")
+        self.assertEqual(self.tp.classify_pad_hit(310, 320, pad), "pad_btn_right")
+        self.assertEqual(self.tp.classify_pad_hit(400, 320, pad), "pad_btn_middle")
+        self.assertEqual(self.tp.classify_pad_hit(250, 200, pad), "pad_surface")
+
+        events = []
+        ctrl = self.tp.DeadzoneController(
+            x_min=0,
+            x_max=1000,
+            y_min=0,
+            y_max=1000,
+            on_move=lambda dx, dy: events.append(("MOVE", dx, dy)),
+            on_scroll=lambda dx, dy: events.append(("SCROLL", dx, dy)),
+            on_click=lambda b: events.append(("CLICK", b)),
+            on_down=lambda b: events.append(("DOWN", b)),
+            on_up=lambda b: events.append(("UP", b)),
+            on_geom=lambda x, y, w, h: events.append(("GEOM", x, y, w, h)),
+            on_hold=lambda a: events.append(("HOLD", a)),
+            on_close=lambda: events.append(("CLOSE",)),
+        )
+        ctrl.set_geometry(100, 100, 400, 240, 1000, 1000, transform=0)
+
+        # 1) Multi-stroke relay movement inside pad_surface emits MOVE and zero passthrough.
+        p1, b1 = ctrl.process_frame({0: {"tracking_id": 1, "x": 200, "y": 200}}, now=1.0)
+        p2, b2 = ctrl.process_frame({0: {"x": 250, "y": 210}}, now=1.05)
+        p3, b3 = ctrl.process_frame({0: {"tracking_id": -1}}, now=1.4)
+        p4, b4 = ctrl.process_frame({0: {"tracking_id": 2, "x": 200, "y": 200}}, now=1.8)
+        p5, b5 = ctrl.process_frame({0: {"x": 240, "y": 200}}, now=1.85)
+        p6, b6 = ctrl.process_frame({0: {"tracking_id": -1}}, now=2.2)
+        self.assertEqual((p1, p2, p3, p4, p5, p6), ([], [], [], [], [], []))
+        self.assertEqual((b1, b2, b3, b4, b5, b6), (None, None, None, None, None, None))
+        moves = [ev for ev in events if ev[0] == "MOVE"]
+        self.assertGreaterEqual(len(moves), 2)
+        self.assertGreater(sum(dx for _, dx, _ in moves), 150)
+
+        # 2) Touch outside padCard passes through cleanly with BTN_TOUCH 1 -> 0.
+        events.clear()
+        p_out, b_out = ctrl.process_frame({0: {"tracking_id": 3, "x": 50, "y": 50}}, now=3.0)
+        p_up, b_up = ctrl.process_frame({0: {"tracking_id": -1}}, now=3.1)
+        self.assertEqual(len(p_out), 1)
+        self.assertEqual(b_out, 1)
+        self.assertEqual(b_up, 0)
+        self.assertEqual(events, [])
+
+        # 3) Bottom buttons: left click + sticky hold on/off with zero passthrough.
+        events.clear()
+        self.assertEqual(ctrl.process_frame({0: {"tracking_id": 4, "x": 140, "y": 320}}, now=4.0)[0], [])
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=4.05)
+        ctrl.process_frame({0: {"tracking_id": 5, "x": 230, "y": 320}}, now=4.2)
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=4.25)
+        ctrl.process_frame({0: {"tracking_id": 6, "x": 230, "y": 320}}, now=4.4)
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=4.45)
+        self.assertEqual(
+            events,
+            [("CLICK", "left"), ("DOWN", "left"), ("HOLD", True), ("UP", "left"), ("HOLD", False)],
+        )
+
+        # 4) Drag bar moves card via GEOM with zero MOVE and zero passthrough.
+        events.clear()
+        p_d1, _ = ctrl.process_frame({0: {"tracking_id": 7, "x": 200, "y": 115}}, now=5.0)
+        p_d2, _ = ctrl.process_frame({0: {"x": 260, "y": 145}}, now=5.1)
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=5.2)
+        self.assertEqual((p_d1, p_d2), ([], []))
+        self.assertEqual(events, [("GEOM", 160, 130, 400, 240)])
+
+        # 5) Two-finger scroll and two-finger tap right-click on pad_surface.
+        events.clear()
+        ctrl.process_frame(
+            {0: {"tracking_id": 8, "x": 250, "y": 220}, 1: {"tracking_id": 9, "x": 300, "y": 220}},
+            now=6.0,
+        )
+        ctrl.process_frame({0: {"x": 250, "y": 240}, 1: {"x": 300, "y": 240}}, now=6.05)
+        ctrl.process_frame({0: {"tracking_id": -1}, 1: {"tracking_id": -1}}, now=6.4)
+        self.assertTrue(any(ev[0] == "SCROLL" for ev in events))
+
+        events.clear()
+        ctrl.process_frame(
+            {0: {"tracking_id": 10, "x": 250, "y": 220}, 1: {"tracking_id": 11, "x": 300, "y": 220}},
+            now=7.0,
+        )
+        ctrl.process_frame({0: {"tracking_id": -1}, 1: {"tracking_id": -1}}, now=7.08)
+        self.assertEqual(events, [("CLICK", "right")])
+
+        # 6) Rotated transform=1 (90 deg): raw (0.20, 0.70) -> screen (1-0.70, 0.20) = (300, 200) -> inside pad!
+        ctrl.set_geometry(160, 130, 400, 240, 1000, 1000, transform=1)
+        events.clear()
+        pr1, _ = ctrl.process_frame({0: {"tracking_id": 12, "x": 200, "y": 700}}, now=8.0)
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=8.05)
+        self.assertEqual(pr1, [])
+        self.assertEqual(events, [("CLICK", "left")])
+
+        # transform=3 (270 deg): raw (0.80, 0.30) -> screen (0.30, 1-0.80) = (300, 200) -> inside pad!
+        ctrl.set_geometry(160, 130, 400, 240, 1000, 1000, transform=3)
+        events.clear()
+        pr2, _ = ctrl.process_frame({0: {"tracking_id": 13, "x": 800, "y": 300}}, now=9.0)
+        ctrl.process_frame({0: {"tracking_id": -1}}, now=9.05)
+        self.assertEqual(pr2, [])
+        self.assertEqual(events, [("CLICK", "left")])
 
     def test_rightclick_coord_transform_and_exclusions(self):
         u, v = 0.25, 0.75

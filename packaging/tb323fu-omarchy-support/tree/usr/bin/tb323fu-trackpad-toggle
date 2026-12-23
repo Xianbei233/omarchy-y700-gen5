@@ -10,9 +10,9 @@ RECT_FILE="$RUNTIME_DIR/tb323fu-trackpad.rect"
 
 PIDS="$(pgrep -f "quickshell -p $TRACKPAD_QML" 2>/dev/null || true)"
 if [ -n "$PIDS" ]; then
-  # Safety release in case sticky drag-select was left active.
+  # Release dead-zone grab and any sticky left-button hold before terminating UI.
   if [ -S "$SOCK" ] && command -v socat >/dev/null 2>&1; then
-    printf 'UP left\n' | socat - "UNIX-CONNECT:$SOCK" >/dev/null 2>&1 || true
+    printf 'DEADZONE_OFF\nUP left\n' | socat - "UNIX-CONNECT:$SOCK" >/dev/null 2>&1 || true
   fi
   kill $PIDS 2>/dev/null || true
   rm -f "$RECT_FILE"
