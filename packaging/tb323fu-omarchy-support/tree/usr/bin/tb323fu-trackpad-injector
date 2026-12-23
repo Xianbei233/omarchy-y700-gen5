@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Relative-mouse + key uinput injector for the TB323FU floating virtual trackpad.
+
+Adapted from javon27/omarchy-surface-touch (trackpad/trackpad-injector.py).
+Runs as root (needs /dev/uinput), creates /run/tb323fu-trackpad.sock (mode 0600,
+chowned to session UID), and verifies every connecting client with SO_PEERCRED.
+
+Protocol (newline-delimited UTF-8):
+  MOVE <dx> <dy>
+  SCROLL <dx> <dy>
+  CLICK left|right|middle
+  DOWN left|right|middle
+  UP left|right|middle
+  KEY esc|space
+"""
+
+import os
+from pathlib import Path
+import socket
+import struct
+import threading
+
+SOCKET_PATH = os.environ.get("TB323FU_TRACKPAD_SOCK", "/run/tb323fu-trackpad.sock")
+_UCRED = struct.Struct("3i")
+EX_CONFIG = 78
+
+VALID_BUTTONS = ("left", "right", "middle")
+VALID_KEYS = ("esc", "space")
+
+
+def log(msg):
+    print(f"tb323fu-trackpad-injector: {msg}", flush=True)
+
+
+def resolve_allowed_uids(env_uid=None, run_user_dir="/run/user", passwd_entries=None):
+    """Determine ``{0, session_uid}`` allowed to connect to the trackpad socket."""
+    raw = os.environ.get("TARGET_UID", "") if env_uid is None else str(env_uid)
+    if raw.isdigit() and int(raw) > 0:
+        return {0, int(raw)}
+
+    try:
+        uids = sorted(
+            int(name) for name in os.listdir(run_user_dir) if name.isdigit() and int(name) > 0
+        )
+    except OSError:
+        uids = []
+    if len(uids) == 1:
+        return {0, uids[0]}
+
+    if passwd_entries is None:
+        import pwd
+
+        passwd_entries = pwd.getpwall()
+    for entry in sorted(passwd_entries, key=lambda e: e.pw_uid):
+        if entry.pw_uid >= 1000 and str(entry.pw_dir).startswith("/home/"):
+            return {0, int(entry.pw_uid)}
+    return {0, 1000}
+
+
+def parse_injector_command(line):
+    """Parse one protocol line into a normalized tuple, or None if invalid."""
+    parts = str(line or "").strip().split()
+    if not parts:
+        return None
+    cmd = parts[0]
+    if cmd in ("MOVE", "SCROLL") and len(parts) == 3:
+        try:
+            return (cmd, int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+    if cmd in ("CLICK", "DOWN", "UP") and len(parts) == 2 and parts[1] in VALID_BUTTONS:
+        return (cmd, parts[1])
+    if cmd == "KEY" and len(parts) == 2 and parts[1] in VALID_KEYS:
+        return (cmd, parts[1])
+    return None
+
+
+def peer_uid(conn):
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
+    _pid, uid, _gid = _UCRED.unpack(creds)
+    return uid
+
+
+def main():
+    from evdev import UInput, ecodes as e
+
+    buttons = {"left": e.BTN_LEFT, "right": e.BTN_RIGHT, "middle": e.BTN_MIDDLE}
+    keys = {"esc": e.KEY_ESC, "space": e.KEY_SPACE}
+
+    ui = UInput(
+        {
+            e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE] + list(keys.values()),
+            e.EV_REL: [
+                e.REL_X,
+                e.REL_Y,
+                e.REL_WHEEL,
+                e.REL_HWHEEL,
+                e.REL_WHEEL_HI_RES,
+                e.REL_HWHEEL_HI_RES,
+            ],
+        },
+        name="tb323fu-virtual-trackpad",
+    )
+    ui_lock = threading.Lock()
+    scroll_accum = {"v": 0.0, "h": 0.0}
+
+    uids = resolve_allowed_uids()
+    session_uid = max(uids)
+
+    sock_path = Path(SOCKET_PATH)
+    if sock_path.exists():
+        sock_path.unlink()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(sock_path))
+    finally:
+        os.umask(old_umask)
+    if session_uid > 0:
+        os.chown(str(sock_path), session_uid, -1)
+    srv.listen(5)
+    log(f"listening on {sock_path} for uids {sorted(uids)}")
+
+    def handle_command(line):
+        parsed = parse_injector_command(line)
+        if parsed is None:
+            log(f"ignored invalid command: {line!r}")
+            return
+        cmd = parsed[0]
+        with ui_lock:
+            if cmd == "MOVE":
+                _c, dx, dy = parsed
+                ui.write(e.EV_REL, e.REL_X, dx)
+                ui.write(e.EV_REL, e.REL_Y, dy)
+                ui.syn()
+            elif cmd == "SCROLL":
+                _c, dx, dy = parsed
+                if dy != 0:
+                    ui.write(e.EV_REL, e.REL_WHEEL_HI_RES, dy)
+                    scroll_accum["v"] += dy
+                    while abs(scroll_accum["v"]) >= 120:
+                        step = 1 if scroll_accum["v"] > 0 else -1
+                        ui.write(e.EV_REL, e.REL_WHEEL, step)
+                        scroll_accum["v"] -= step * 120
+                if dx != 0:
+                    # evdev REL_HWHEEL sign is inverted relative to REL_WHEEL.
+                    hdx = -dx
+                    ui.write(e.EV_REL, e.REL_HWHEEL_HI_RES, hdx)
+                    scroll_accum["h"] += hdx
+                    while abs(scroll_accum["h"]) >= 120:
+                        step = 1 if scroll_accum["h"] > 0 else -1
+                        ui.write(e.EV_REL, e.REL_HWHEEL, step)
+                        scroll_accum["h"] -= step * 120
+                ui.syn()
+            elif cmd == "CLICK":
+                btn = buttons[parsed[1]]
+                ui.write(e.EV_KEY, btn, 1)
+                ui.syn()
+                ui.write(e.EV_KEY, btn, 0)
+                ui.syn()
+            elif cmd == "DOWN":
+                ui.write(e.EV_KEY, buttons[parsed[1]], 1)
+                ui.syn()
+            elif cmd == "UP":
+                ui.write(e.EV_KEY, buttons[parsed[1]], 0)
+                ui.syn()
+            elif cmd == "KEY":
+                key = keys[parsed[1]]
+                ui.write(e.EV_KEY, key, 1)
+                ui.syn()
+                ui.write(e.EV_KEY, key, 0)
+                ui.syn()
+
+    def handle_client(conn):
+        buf = b""
+        try:
+            with conn:
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        try:
+                            handle_command(raw_line.decode("utf-8", "ignore"))
+                        except Exception as exc:
+                            log(f"command error: {exc}")
+        except Exception as exc:
+            log(f"connection error: {exc}")
+
+    while True:
+        conn, _ = srv.accept()
+        try:
+            uid = peer_uid(conn)
+        except OSError as exc:
+            log(f"could not read peer credentials: {exc}")
+            conn.close()
+            continue
+        if uid not in uids:
+            log(f"refused connection from uid {uid}")
+            conn.close()
+            continue
+        threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

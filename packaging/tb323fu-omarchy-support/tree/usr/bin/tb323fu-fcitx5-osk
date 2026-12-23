@@ -820,7 +820,40 @@ def run_app() -> int:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
 
+        def _osk_rect_path(self) -> Path:
+            rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+            return Path(rt) / "tb323fu-osk.rect"
+
+        def _write_rect_file(self, x: int, y: int, w: int, h: int) -> None:
+            if not self._visible or w <= 0 or h <= 0:
+                self._clear_rect_file()
+                return
+            p = self._osk_rect_path()
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(f".{p.name}.tmp")
+                tmp.write_text(f"{int(x)} {int(y)} {int(w)} {int(h)}\n", encoding="utf-8")
+                tmp.replace(p)
+            except OSError:
+                pass
+
+        def _clear_rect_file(self) -> None:
+            try:
+                self._osk_rect_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        def _publish_docked_rect(self) -> bool:
+            if not self._visible or self._mode == "floating" or self.win is None:
+                return GLib.SOURCE_REMOVE
+            mon_w, mon_h, _rtop = self._get_monitor_geometry()
+            _cw, card_h = self._measure_card_size(mon_w or 950)
+            if mon_w > 0 and mon_h > 0 and card_h > 0:
+                self._write_rect_file(0, max(0, mon_h - card_h), mon_w, card_h)
+            return GLib.SOURCE_REMOVE
+
         def _on_signal(self) -> bool:
+            self._clear_rect_file()
             self.quit()
             return GLib.SOURCE_REMOVE
 
@@ -1020,6 +1053,7 @@ def run_app() -> int:
                 self._float_y = y
                 if self.root_box.get_parent() is self.float_stage:
                     self.float_stage.move(self.root_box, x, y)
+            self._write_rect_file(x, y, w, card_h)
             try:
                 import cairo
 
@@ -1790,12 +1824,14 @@ def run_app() -> int:
                     GLib.idle_add(self._refresh_floating_input_region)
                 else:
                     self._set_input_region_full()
+                    GLib.idle_add(self._publish_docked_rect)
             return GLib.SOURCE_REMOVE
 
         def _hide_keyboard(self) -> None:
             self._cancel_repeat()
             self._dragging = False
             self._visible = False
+            self._clear_rect_file()
             self._clear_candidates()
             self._reset_all_modifiers()
             if self.win is not None:

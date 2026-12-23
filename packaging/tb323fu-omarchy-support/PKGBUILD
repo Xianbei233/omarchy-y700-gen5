@@ -11,6 +11,7 @@ depends=(
   'bash'
   'python'
   'python-cairo'
+  'python-evdev'
   'python-gobject'
   'glib2'
   'hyprland'

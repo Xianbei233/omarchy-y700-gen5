@@ -1,0 +1,12 @@
+[Unit]
+Description=TB323FU rotation-aware two-finger-tap-to-right-click
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/bin/tb323fu-two-finger-rightclick
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

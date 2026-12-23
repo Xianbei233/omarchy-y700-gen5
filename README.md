@@ -57,8 +57,11 @@
   - **边缘快捷**：底部单指上滑（屏幕键盘）、底部双指上滑（应用抽屉）、顶部下拉（Omarchy 菜单）
   - **边缘无极调节**（非阻塞异步执行，上滑增大 / 下滑减小）：左侧边缘上下滑（亮度）、右侧边缘上下滑（音量）
   - **三指操作**：上滑（应用抽屉）、下滑（最小化到 Dock）、轻点（切换浮动并显示 `hyprbars` 标题栏按钮）、长按（拖动窗口）
-  - **四指操作**：下滑（关闭窗口）、上滑（全屏）、左右滑（移至相邻工作区）
-- **自动旋转（`tb323fu-hypr-autorotate`）**：适配 Hyprland 0.57.2 Lua IPC（`hyprctl eval`），实机确认四向映射（`normal=0`、`left-up=1`、`bottom-up=2`、`right-up=3`），支持唤醒瞬间 `undefined` 过滤、`350 ms` 防抖、`iio-sensor-proxy 3.9` 启动竞态防卡死与自愈、避让 `omarchy-monitor-modeless.lock` 恢复锁以及监听 `configreloaded` 自动恢复旋转方向；当竖屏逻辑宽度小于 `760px`（`PORTRAIT_COMPACT_BAR=1`）时自动将顶栏切换为精简布局防止模块重叠，切回横屏自动无损还原完整布局；快捷键 `SUPER+SHIFT+R` 锁定方向。
+  - **四指操作**：轻点（切换悬浮虚拟触控板）、下滑（关闭窗口）、上滑（全屏）、左右滑（移至相邻工作区）
+- **双指轻点右键与悬浮虚拟触控板（解决无鼠标 Hover / 精确操作）**：
+  - `tb323fu-two-finger-rightclick`：被动读取触控屏（不抢占 `EVIOCGRAB`），按当前旋转角度变换坐标后注入绝对右键；自动跳过浏览器（保留原生双指右键）以及正在显示的虚拟键盘 / 触控板区域。
+  - `tb323fu-trackpad-injector` + `trackpad/shell.qml`（四指轻点 / 顶栏「虚拟触控板」/ `SUPER+SHIFT+T`）：通过 `/run/tb323fu-trackpad.sock`（`0600` + `SO_PEERCRED`）注入真实相对鼠标移动与滚动，支持 **单指移动触发 Hover**、单指轻点左键、双击按住拖选、双指滚动/右键、三指中键，底部自带「左键 / 拖住 / 右键 / 中键」按钮与右下角缩放手柄。
+- **自动旋转（`tb323fu-hypr-autorotate`）**：适配 Hyprland 0.57.2 Lua IPC（`hyprctl eval`），实机确认四向映射（`normal=0`、`left-up=1`、`bottom-up=2`、`right-up=3`），支持唤醒瞬间 `undefined` 过滤、`350 ms` 防抖、`iio-sensor-proxy 3.9` 启动竞态防卡死与自愈、通过 `fcntl.flock` 探测 `omarchy-monitor-modeless.lock` 恢复锁以及监听 `configreloaded` 自动恢复旋转方向；当竖屏逻辑宽度小于 `760px`（`PORTRAIT_COMPACT_BAR=1`）时自动将顶栏切换为精简布局防止模块重叠，切回横屏自动无损还原完整布局；快捷键 `SUPER+SHIFT+R` 锁定方向。
 - **电源键与自动熄屏 / 休眠（`hypridle` + `tb323fu-idle-action` + `tb323fu-power-button` + `tb323fu-resume-stamp`）**：空闲 `120s` 调暗 → `180s` 关闭屏幕（DPMS off）→ `300s` 进入 `s2idle` 休眠，并实时尊重 Omarchy「禁止休眠（`stay-awake`）」开关及应用防休眠抑制器；短按电源键在熄屏与亮屏间切换，通过 `systemd-sleep` `post` 钩子 + `hypridle` `after_sleep_cmd` + 单调时钟三重防抖避免唤醒按键立刻再次熄屏。
 - **USB 网卡直连（`usb0`）**：通过 `systemd-networkd` 在 `192.168.7.2/24` 提供 DHCP（`EmitDNS=no`、`EmitRouter=no`，NetworkManager 设为 unmanaged），即插即用 SSH 维护与救援。
 - **`hypr-tablet.lua` 与 Chrome 触控包装**：默认 `scale = 2`、绑定触控与手写笔到 `DSI-1`；快捷键 `SUPER+SHIFT+K`（屏幕键盘）、`SUPER+SHIFT+R`（旋转锁）、`SUPER+SHIFT+F`（刷新率切换）；`/usr/bin/tb323fu-google-chrome` 注入 Wayland 原生、触控事件与 Wayland IME 参数，支持在 `/etc/tb323fu/chrome.conf` 按需开启 `FD_MESA_DEBUG=flush` 或 VA-API。

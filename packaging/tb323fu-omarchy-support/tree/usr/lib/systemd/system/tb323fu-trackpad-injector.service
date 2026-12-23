@@ -1,0 +1,13 @@
+[Unit]
+Description=TB323FU relative-mouse injector for the floating virtual trackpad
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/bin/tb323fu-trackpad-injector
+Restart=always
+RestartSec=1
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

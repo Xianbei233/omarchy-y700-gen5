@@ -29,7 +29,7 @@
    - 提供 Hyprland 0.57.2 原生多指与边缘触控手势插件及 Lua 实时手势（亮度/音量）参考实现（本仓库仅提供构建脚本 `tools/build-hyprgrass.sh` 与异步包装 `tb323fu-hyprgrass-extras.lua`，未内置或加载 `hypr-osk`）。
 
 9. **[javon27/omarchy-surface-touch](https://github.com/javon27/omarchy-surface-touch)** 与 **[andreiyurik/omarchy-tablet-mode](https://github.com/andreiyurik/omarchy-tablet-mode)**
-   - 参考了 `hyprctl -j monitors` 动态面板几何检测、`omarchy-monitor-modeless.lock` 避让锁、Hyprland `.socket2.sock` `configreloaded` 后自动恢复方向以及悬浮 Overlay 面板避免相对位移 feedback loop 的拖动设计思路。
+   - 参考并适配了 `hyprctl -j monitors` 动态面板几何检测、`omarchy-monitor-modeless.lock` `flock` 避让锁、Hyprland `.socket2.sock` `configreloaded` 后自动恢复方向、双指轻点右键守护进程（增加旋转坐标映射与 OSK/触控板防误触区域）以及悬浮虚拟触控板 `uinput` 注入器与 Quickshell 面板（改用静止全屏舞台 + `mask: Region` 防拖动漂移）。
 
 10. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
    - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。

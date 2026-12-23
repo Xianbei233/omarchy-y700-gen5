@@ -163,7 +163,11 @@ if hl.plugin and hl.plugin.hyprgrass then
     mouse = true,
   })
 
-  -- 4-finger window management.
+  -- 4-finger window management & virtual trackpad toggle.
+  hg.bind({
+    pattern = { kind = "tap", fingers = 4 },
+    action = hl.dsp.exec_cmd("/usr/bin/tb323fu-trackpad-toggle"),
+  })
   hg.bind({
     pattern = { kind = "swipe", fingers = 4, direction = "down" },
     action = hl.dsp.window.close(),
@@ -187,6 +191,7 @@ o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button
 
 -- Tablet hotkeys (for external keyboards or mapped buttons).
 o.bind("SUPER + SHIFT + K", "Toggle on-screen keyboard", "/usr/bin/tb323fu-osk-toggle")
+o.bind("SUPER + SHIFT + T", "Toggle virtual trackpad", "/usr/bin/tb323fu-trackpad-toggle")
 o.bind("SUPER + SHIFT + R", "Toggle auto-rotation lock", "/usr/bin/tb323fu-autorotate-toggle")
 o.bind("SUPER + SHIFT + F", "Cycle tablet refresh rate", "/usr/bin/tb323fu-refresh-cycle")
 

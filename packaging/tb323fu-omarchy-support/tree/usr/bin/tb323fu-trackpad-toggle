@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Toggle the TB323FU floating virtual trackpad (Quickshell overlay + uinput).
+set -eu
+
+TRACKPAD_QML="/usr/share/tb323fu-omarchy/trackpad/shell.qml"
+SOCK="/run/tb323fu-trackpad.sock"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+RECT_FILE="$RUNTIME_DIR/tb323fu-trackpad.rect"
+
+PIDS="$(pgrep -f "quickshell -p $TRACKPAD_QML" 2>/dev/null || true)"
+if [ -n "$PIDS" ]; then
+  # Safety release in case sticky drag-select was left active.
+  if [ -S "$SOCK" ] && command -v socat >/dev/null 2>&1; then
+    printf 'UP left\n' | socat - "UNIX-CONNECT:$SOCK" >/dev/null 2>&1 || true
+  fi
+  kill $PIDS 2>/dev/null || true
+  rm -f "$RECT_FILE"
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl eval 'hl.config({ cursor = { hide_on_touch = true } })' >/dev/null 2>&1 || true
+  fi
+else
+  if [ ! -f "$TRACKPAD_QML" ]; then
+    echo "tb323fu-trackpad-toggle: missing $TRACKPAD_QML" >&2
+    exit 1
+  fi
+  nohup quickshell -p "$TRACKPAD_QML" >/dev/null 2>&1 &
+  # Keep cursor visible while touching the virtual trackpad for hover workflows.
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl eval 'hl.config({ cursor = { hide_on_touch = false } })' >/dev/null 2>&1 || true
+  fi
+fi

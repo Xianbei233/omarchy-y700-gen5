@@ -62,6 +62,7 @@
     "glib2",
     "python",
     "python-cairo",
+    "python-evdev",
     "python-gobject",
     "python-pyudev",
     "qrtr-git",

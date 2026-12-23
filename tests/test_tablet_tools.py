@@ -56,6 +56,7 @@ class TestSourceJson(unittest.TestCase):
             "wtype",
             "python-gobject",
             "python-cairo",
+            "python-evdev",
             "xorg-xwayland",
             "socat",
             "bc",
@@ -134,6 +135,8 @@ class TestPluginMetadata(unittest.TestCase):
             "win_float",
             "win_fullscreen",
             "win_close",
+            "trackpad",
+            "sleep",
         ):
             self.assertIn(key, zh)
 
@@ -201,6 +204,22 @@ class TestAutorotate(unittest.TestCase):
                 else:
                     os.environ["XDG_RUNTIME_DIR"] = old
             self.assertEqual(env["XDG_RUNTIME_DIR"], tmp)
+
+    def test_modeless_lock_uses_flock_not_existence(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "omarchy-monitor-modeless.lock"
+            self.assertFalse(self.mod.modeless_lock_active(lock_path))
+            lock_path.touch()
+            self.assertFalse(self.mod.modeless_lock_active(lock_path))
+            with lock_path.open("a+") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    self.assertTrue(self.mod.modeless_lock_active(lock_path))
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            self.assertFalse(self.mod.modeless_lock_active(lock_path))
 
     def test_claim_gate_and_stall_detection(self):
         self.assertFalse(self.mod.should_claim_on_owner(False))
@@ -634,6 +653,8 @@ class TestTouchGestures(unittest.TestCase):
             'kind = "swipe", fingers = 4, direction = "up"',
             'kind = "swipe", fingers = 4, direction = "left"',
             'kind = "swipe", fingers = 4, direction = "right"',
+            'kind = "tap", fingers = 4',
+            "/usr/bin/tb323fu-trackpad-toggle",
             "extras.brightness_action",
             "extras.volume_action",
             "omarchy-shell omarchy.dock apps",
@@ -669,6 +690,46 @@ class TestTouchGestures(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0)
             self.assertEqual(res.stdout, "")
+
+
+class TestTrackpadAndRightClick(unittest.TestCase):
+    def setUp(self):
+        self.tp = load_python_script("tb323fu_trackpad_injector", BIN / "tb323fu-trackpad-injector")
+        self.rc = load_python_script("tb323fu_two_finger_rightclick", BIN / "tb323fu-two-finger-rightclick")
+
+    def test_injector_command_parser_and_allowed_uids(self):
+        self.assertEqual(self.tp.parse_injector_command("MOVE 12 -5"), ("MOVE", 12, -5))
+        self.assertEqual(self.tp.parse_injector_command("SCROLL 0 -120"), ("SCROLL", 0, -120))
+        self.assertEqual(self.tp.parse_injector_command("CLICK right"), ("CLICK", "right"))
+        self.assertEqual(self.tp.parse_injector_command("DOWN left"), ("DOWN", "left"))
+        self.assertEqual(self.tp.parse_injector_command("UP left"), ("UP", "left"))
+        self.assertEqual(self.tp.parse_injector_command("KEY esc"), ("KEY", "esc"))
+        for bad in ("", "MOVE 1", "MOVE a b", "CLICK bogus", "KEY rm"):
+            self.assertIsNone(self.tp.parse_injector_command(bad))
+
+        self.assertEqual(self.tp.resolve_allowed_uids(env_uid="1001"), {0, 1001})
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "1002").mkdir()
+            self.assertEqual(self.tp.resolve_allowed_uids(env_uid="", run_user_dir=tmp), {0, 1002})
+
+    def test_rightclick_coord_transform_and_exclusions(self):
+        u, v = 0.25, 0.75
+        self.assertEqual(self.rc.transform_touch_coords(u, v, 0), (0.25, 0.75))
+        self.assertEqual(self.rc.transform_touch_coords(u, v, 1), (0.25, 0.25))
+        self.assertEqual(self.rc.transform_touch_coords(u, v, 2), (0.75, 0.25))
+        self.assertEqual(self.rc.transform_touch_coords(u, v, 3), (0.75, 0.75))
+
+        self.assertTrue(self.rc.point_in_rect(100, 200, (50, 150, 100, 100)))
+        self.assertFalse(self.rc.point_in_rect(200, 200, (50, 150, 100, 100)))
+        self.assertTrue(self.rc.should_skip_window_class("google-chrome"))
+        self.assertTrue(self.rc.should_skip_window_class("Firefox"))
+        self.assertFalse(self.rc.should_skip_window_class("foot"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "tb323fu-osk.rect").write_text("10 20 300 200\n", encoding="utf-8")
+            (Path(tmp) / "tb323fu-trackpad.rect").write_text("400 300 250 180\n", encoding="utf-8")
+            rects = self.rc.load_excluded_rects(tmp)
+            self.assertEqual(rects, [(10.0, 20.0, 300.0, 200.0), (400.0, 300.0, 250.0, 180.0)])
 
 
 class TestCheckTabletPreflight(unittest.TestCase):

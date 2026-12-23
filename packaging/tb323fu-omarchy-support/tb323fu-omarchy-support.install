@@ -18,6 +18,13 @@ post_install() {
      [ -e /etc/systemd/user/tb323fu-speaker-gain.service ]; then
     systemctl --global enable tb323fu-speaker-gain.service >/dev/null 2>&1 || true
   fi
+
+  # Enable virtual trackpad injector and rotation-aware two-finger right-click daemons.
+  if [ -d /run/systemd/system ]; then
+    systemctl enable \
+      tb323fu-trackpad-injector.service \
+      tb323fu-two-finger-rightclick.service >/dev/null 2>&1 || true
+  fi
 }
 
 post_upgrade() {

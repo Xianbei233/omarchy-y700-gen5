@@ -7,6 +7,8 @@
   "win_fullscreen": "全屏",
   "win_close": "关闭",
   "osk": "屏幕键盘",
+  "trackpad": "虚拟触控板",
+  "sleep": "熄屏休眠",
   "rotate": "旋转锁",
   "rotate_locked": "旋转已锁",
   "rotate_auto": "自动旋转",

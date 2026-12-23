@@ -16,11 +16,12 @@ BarWidget {
   property bool dt2wActive: false
   property bool torchActive: false
   property bool rotateLocked: false
+  property bool trackpadActive: false
   property string ledMode: "off"
   property string perfProfile: "balanced"
 
   readonly property var winActionIds: ["apps", "float", "fullscreen", "close"]
-  readonly property var tileIds: ["osk", "rotate", "refresh", "torch", "bypass", "dt2w"]
+  readonly property var tileIds: ["osk", "trackpad", "rotate", "refresh", "torch", "bypass", "dt2w", "sleep"]
   readonly property var ledModeIds: ["off", "charge", "solid", "breathe", "rainbow"]
   readonly property var perfIds: ["power-saver", "balanced", "performance"]
 
@@ -72,7 +73,11 @@ BarWidget {
 
   function applyStatusOutput(raw) {
     var text = String(raw || "")
-    var parts = text.split("___LOCK___")
+    var padParts = text.split("___PAD___")
+    if (padParts.length > 1) {
+      root.trackpadActive = padParts[1].indexOf("on") !== -1
+    }
+    var parts = padParts[0].split("___LOCK___")
     if (parts.length > 1) {
       root.rotateLocked = parts[1].indexOf("locked") !== -1
     }
@@ -102,25 +107,30 @@ BarWidget {
 
   function tileGlyph(id) {
     if (id === "osk") return "󰌓"
+    if (id === "trackpad") return "󰟸"
     if (id === "rotate") return root.rotateLocked ? "󰑴" : "󰑵"
     if (id === "refresh") return "󰑐"
     if (id === "torch") return "󰉄"
     if (id === "bypass") return "󰂄"
     if (id === "dt2w") return "󰝁"
+    if (id === "sleep") return "󰤄"
     return "󰓶"
   }
 
   function tileLabel(id) {
     if (id === "osk") return strings.t("osk")
+    if (id === "trackpad") return strings.t("trackpad")
     if (id === "rotate") return root.rotateLocked ? strings.t("rotate_locked") : strings.t("rotate_auto")
     if (id === "refresh") return strings.t("refresh")
     if (id === "torch") return root.torchActive ? strings.t("torch_off") : strings.t("torch_on")
     if (id === "bypass") return root.bypassActive ? strings.t("bypass_off") : strings.t("bypass_on")
     if (id === "dt2w") return root.dt2wActive ? strings.t("dt2w_off") : strings.t("dt2w_on")
+    if (id === "sleep") return strings.t("sleep")
     return id
   }
 
   function tileActive(id) {
+    if (id === "trackpad") return root.trackpadActive
     if (id === "rotate") return root.rotateLocked
     if (id === "torch") return root.torchActive
     if (id === "bypass") return root.bypassActive
@@ -131,6 +141,10 @@ BarWidget {
   function triggerTile(id) {
     if (id === "osk") {
       root.execCmd("/usr/bin/tb323fu-osk-toggle")
+    } else if (id === "trackpad") {
+      root.trackpadActive = !root.trackpadActive
+      root.close()
+      root.execCmd("/usr/bin/tb323fu-trackpad-toggle")
     } else if (id === "rotate") {
       root.rotateLocked = !root.rotateLocked
       root.execCmd("/usr/bin/tb323fu-autorotate-toggle")
@@ -145,6 +159,9 @@ BarWidget {
     } else if (id === "dt2w") {
       root.dt2wActive = !root.dt2wActive
       root.execCmd("tb323fu-ctl touch tap-to-wake " + (root.dt2wActive ? "on" : "off"))
+    } else if (id === "sleep") {
+      root.close()
+      root.execCmd("/usr/bin/tb323fu-power-button")
     }
   }
 
@@ -188,7 +205,7 @@ BarWidget {
 
   Process {
     id: statusProc
-    command: ["sh", "-c", "tb323fu-ctl --json status 2>/dev/null; echo '___LOCK___'; [ -f \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/tb323fu-autorotate-locked\" ] && echo locked || echo auto"]
+    command: ["sh", "-c", "tb323fu-ctl --json status 2>/dev/null; echo '___LOCK___'; [ -f \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/tb323fu-autorotate-locked\" ] && echo locked || echo auto; echo '___PAD___'; pgrep -f 'tb323fu-omarchy/trackpad/shell.qml' >/dev/null 2>&1 && echo on || echo off"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyStatusOutput(text)

@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Rotation-aware two-finger-tap-to-right-click daemon for TB323FU touchscreen.
+
+Adapted from javon27/omarchy-surface-touch (two-finger-right-click/two-finger-right-click.py).
+Passively reads the direct-input touchscreen (never calls EVIOCGRAB) and emits a
+right-click via an absolute uinput pointer after transforming coordinates for the
+current Hyprland output rotation. Skips browsers with native two-finger tap gestures
+and skips taps landing inside active OSK or virtual trackpad rects.
+"""
+
+import glob
+import json
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import time
+
+DEVICE_NAME = os.environ.get("TOUCH_DEVICE_NAME")
+TAP_MAX_DURATION = int(os.environ.get("TAP_MAX_DURATION_MS", "350")) / 1000.0
+SECOND_FINGER_WINDOW = int(os.environ.get("SECOND_FINGER_WINDOW_MS", "150")) / 1000.0
+MOVE_FUZZ_PERCENT = float(os.environ.get("MOVE_FUZZ_PERCENT", "3.0"))
+
+NATIVE_GESTURE_APPS = (
+    "chromium",
+    "chrome",
+    "firefox",
+    "brave",
+    "vivaldi",
+    "opera",
+    "microsoft-edge",
+)
+
+ABS_RANGE_MAX = 65535
+
+
+def log(msg):
+    print(f"tb323fu-two-finger-rightclick: {msg}", flush=True)
+
+
+def transform_touch_coords(u, v, transform):
+    """Map normalized raw touchscreen (u, v) in [0, 1] to rotated screen coordinates."""
+    u = max(0.0, min(1.0, float(u)))
+    v = max(0.0, min(1.0, float(v)))
+    t = int(transform or 0) % 4
+    if t == 1:
+        return (1.0 - v, u)
+    if t == 2:
+        return (1.0 - u, 1.0 - v)
+    if t == 3:
+        return (v, 1.0 - u)
+    return (u, v)
+
+
+def point_in_rect(px, py, rect):
+    """Return True if (px, py) lies inside ``(x, y, w, h)``."""
+    rx, ry, rw, rh = rect
+    if rw <= 0 or rh <= 0:
+        return False
+    return rx <= px <= (rx + rw) and ry <= py <= (ry + rh)
+
+
+def load_excluded_rects(runtime_dir):
+    """Load visible OSK and virtual trackpad exclusion rects from runtime_dir."""
+    rects = []
+    rt = Path(runtime_dir)
+    for name in ("tb323fu-osk.rect", "tb323fu-trackpad.rect"):
+        p = rt / name
+        if not p.is_file():
+            continue
+        try:
+            parts = p.read_text(encoding="utf-8").strip().split()
+            if len(parts) == 4:
+                x, y, w, h = (float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]))
+                if w > 0 and h > 0:
+                    rects.append((x, y, w, h))
+        except (OSError, ValueError):
+            continue
+    return rects
+
+
+def should_skip_window_class(win_class, skip_list=NATIVE_GESTURE_APPS):
+    """Return True if the active window already handles two-finger-tap context menus."""
+    if not win_class:
+        return False
+    low = str(win_class).lower()
+    return any(tok in low for tok in skip_list)
+
+
+def resolve_session_target():
+    """Return ``(runtime_dir, uid, gid)`` for the active desktop session."""
+    env_rt = os.environ.get("USER_XDG_RUNTIME_DIR")
+    if env_rt:
+        raw_uid = os.environ.get("TARGET_UID") or os.path.basename(env_rt.rstrip("/"))
+        if raw_uid.isdigit() and int(raw_uid) > 0:
+            uid = int(raw_uid)
+            try:
+                return (env_rt, uid, pwd.getpwuid(uid).pw_gid)
+            except KeyError:
+                pass
+    try:
+        for sock in sorted(glob.glob("/run/user/*/hypr/*/.socket.sock")):
+            parts = Path(sock).parts
+            # ('/', 'run', 'user', '<uid>', 'hypr', '<sig>', '.socket.sock')
+            if len(parts) >= 7 and parts[3].isdigit() and int(parts[3]) > 0:
+                uid = int(parts[3])
+                try:
+                    return (f"/run/user/{uid}", uid, pwd.getpwuid(uid).pw_gid)
+                except KeyError:
+                    continue
+    except OSError:
+        pass
+    return (None, None, None)
+
+
+def query_hypr_state():
+    """Query focused monitor logical geometry, transform, and active window class."""
+    rt, uid, gid = resolve_session_target()
+    if not rt or uid is None:
+        return (None, 0, 0, 0, None)
+    hypr_dir = Path(rt) / "hypr"
+    if not hypr_dir.is_dir():
+        return (rt, 0, 0, 0, None)
+    for entry in sorted(hypr_dir.iterdir()):
+        if not entry.is_dir() or not (entry / ".socket.sock").exists():
+            continue
+        env = {
+            **os.environ,
+            "HYPRLAND_INSTANCE_SIGNATURE": entry.name,
+            "XDG_RUNTIME_DIR": rt,
+        }
+        try:
+            mon_res = subprocess.run(
+                ["hyprctl", "-j", "monitors"],
+                env=env,
+                user=uid,
+                group=gid,
+                extra_groups=[],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+            win_res = subprocess.run(
+                ["hyprctl", "-j", "activewindow"],
+                env=env,
+                user=uid,
+                group=gid,
+                extra_groups=[],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+            monitors = json.loads(mon_res.stdout) if mon_res.returncode == 0 and mon_res.stdout.strip() else []
+            chosen = None
+            for mon in monitors:
+                if mon.get("focused"):
+                    chosen = mon
+                    break
+            if chosen is None:
+                for mon in monitors:
+                    if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
+                        chosen = mon
+                        break
+            if chosen is None and monitors:
+                chosen = monitors[0]
+
+            logical_w = logical_h = transform = 0
+            if chosen:
+                w = int(chosen.get("width") or 0)
+                h = int(chosen.get("height") or 0)
+                scale = float(chosen.get("scale") or 1.0)
+                transform = int(chosen.get("transform") or 0)
+                if transform % 2 == 1:
+                    w, h = h, w
+                if w > 0 and h > 0 and scale > 0:
+                    logical_w = int(round(w / scale))
+                    logical_h = int(round(h / scale))
+
+            win_data = json.loads(win_res.stdout) if win_res.returncode == 0 and win_res.stdout.strip() else {}
+            win_class = win_data.get("class") if isinstance(win_data, dict) else None
+            return (rt, logical_w, logical_h, transform, win_class)
+        except Exception:
+            continue
+    return (rt, 0, 0, 0, None)
+
+
+def _touchscreens(evdev, e):
+    found = []
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        caps = dev.capabilities().get(e.EV_ABS) or []
+        if not any(code == e.ABS_MT_SLOT for code, _ in caps):
+            continue
+        try:
+            if e.INPUT_PROP_DIRECT not in dev.input_props():
+                continue
+        except Exception:
+            pass
+        found.append(dev)
+    return found
+
+
+def find_device(evdev, e):
+    if DEVICE_NAME:
+        for path in evdev.list_devices():
+            try:
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue
+            if dev.name == DEVICE_NAME:
+                return dev
+        return None
+    candidates = _touchscreens(evdev, e)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def wait_for_device(evdev, e):
+    reported = False
+    while True:
+        dev = find_device(evdev, e)
+        if dev is not None:
+            return dev
+        if not reported:
+            log("waiting for direct-input multitouch touchscreen...")
+            reported = True
+        time.sleep(2)
+
+
+def main():
+    import evdev
+    from evdev import AbsInfo, UInput, ecodes as e
+
+    ui = UInput(
+        {
+            e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT],
+            e.EV_ABS: [
+                (e.ABS_X, AbsInfo(value=0, min=0, max=ABS_RANGE_MAX, fuzz=0, flat=0, resolution=0)),
+                (e.ABS_Y, AbsInfo(value=0, min=0, max=ABS_RANGE_MAX, fuzz=0, flat=0, resolution=0)),
+            ],
+        },
+        name="tb323fu-two-finger-rightclick",
+    )
+
+    while True:
+        dev = wait_for_device(evdev, e)
+        x_info = dev.absinfo(e.ABS_MT_POSITION_X)
+        y_info = dev.absinfo(e.ABS_MT_POSITION_Y)
+        span_x = max(1, x_info.max - x_info.min)
+        span_y = max(1, y_info.max - y_info.min)
+        fuzz_x = span_x * MOVE_FUZZ_PERCENT / 100.0
+        fuzz_y = span_y * MOVE_FUZZ_PERCENT / 100.0
+        log(
+            f"Watching {dev.path} ({dev.name}) "
+            f"axis range {x_info.min}-{x_info.max} x {y_info.min}-{y_info.max}"
+        )
+
+        slots = {}
+        last_pos = {}
+        start_pos = {}
+        cur_slot = 0
+        state = "idle"
+        gesture_start = None
+
+        def reset():
+            nonlocal state, gesture_start, start_pos, last_pos
+            state = "idle"
+            gesture_start = None
+            start_pos = {}
+            last_pos = {}
+
+        def abort():
+            nonlocal state
+            state = "aborted"
+
+        def check_fuzz(slot):
+            if slot not in slots:
+                return
+            cx, cy = slots[slot]["x"], slots[slot]["y"]
+            if cx is None or cy is None:
+                return
+            last_pos[slot] = (cx, cy)
+            if slot not in start_pos:
+                start_pos[slot] = (cx, cy)
+                return
+            if state != "two-down":
+                return
+            sx, sy = start_pos[slot]
+            if abs(cx - sx) > fuzz_x or abs(cy - sy) > fuzz_y:
+                abort()
+
+        def fire_click():
+            rt, logical_w, logical_h, transform, win_class = query_hypr_state()
+            if should_skip_window_class(win_class):
+                return
+            xs = [p[0] for p in last_pos.values()]
+            ys = [p[1] for p in last_pos.values()]
+            if not xs or not ys:
+                return
+            raw_mx = sum(xs) / len(xs)
+            raw_my = sum(ys) / len(ys)
+            u = (raw_mx - x_info.min) / span_x
+            v = (raw_my - y_info.min) / span_y
+            su, sv = transform_touch_coords(u, v, transform)
+            if rt and logical_w > 0 and logical_h > 0:
+                sx = su * logical_w
+                sy = sv * logical_h
+                for rect in load_excluded_rects(rt):
+                    if point_in_rect(sx, sy, rect):
+                        return
+            abs_x = int(round(su * ABS_RANGE_MAX))
+            abs_y = int(round(sv * ABS_RANGE_MAX))
+            ui.write(e.EV_ABS, e.ABS_X, abs_x)
+            ui.write(e.EV_ABS, e.ABS_Y, abs_y)
+            ui.syn()
+            ui.write(e.EV_KEY, e.BTN_RIGHT, 1)
+            ui.syn()
+            time.sleep(0.01)
+            ui.write(e.EV_KEY, e.BTN_RIGHT, 0)
+            ui.syn()
+
+        try:
+            for ev in dev.read_loop():
+                if ev.type == e.EV_ABS:
+                    if ev.code == e.ABS_MT_SLOT:
+                        cur_slot = ev.value
+                    elif ev.code == e.ABS_MT_TRACKING_ID:
+                        if ev.value == -1:
+                            slots.pop(cur_slot, None)
+                        else:
+                            slots[cur_slot] = {"x": None, "y": None}
+                            now = time.monotonic()
+                            if state == "idle":
+                                state = "one-down"
+                                gesture_start = now
+                            elif state == "one-down" and len(slots) == 2:
+                                if now - gesture_start <= SECOND_FINGER_WINDOW:
+                                    state = "two-down"
+                                else:
+                                    abort()
+                            else:
+                                abort()
+                    elif ev.code == e.ABS_MT_POSITION_X:
+                        if cur_slot in slots:
+                            slots[cur_slot]["x"] = ev.value
+                            check_fuzz(cur_slot)
+                    elif ev.code == e.ABS_MT_POSITION_Y:
+                        if cur_slot in slots:
+                            slots[cur_slot]["y"] = ev.value
+                            check_fuzz(cur_slot)
+                elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                    if len(slots) == 0 and state != "idle":
+                        elapsed = (time.monotonic() - gesture_start) if gesture_start else None
+                        if state == "two-down" and elapsed is not None and elapsed <= TAP_MAX_DURATION:
+                            fire_click()
+                        reset()
+        except OSError as exc:
+            log(f"touch device error ({exc}), reopening...")
+            try:
+                dev.close()
+            except OSError:
+                pass
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
