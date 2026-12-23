@@ -63,16 +63,6 @@ hl.config({
   },
 })
 
--- Keep kylin-virtual-keyboard floating, pinned, borderless, and non-focus-stealing.
-o.window("^kylin-virtual-keyboard$", {
-  float = true,
-  pin = true,
-  no_initial_focus = true,
-  no_focus = true,
-  border_size = 0,
-  no_shadow = true,
-})
-
 -- Power button toggles screen off / s2idle sleep instead of opening the system menu.
 o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button", { locked = true })
 

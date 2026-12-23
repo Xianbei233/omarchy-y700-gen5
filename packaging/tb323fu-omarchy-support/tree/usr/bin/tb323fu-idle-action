@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Run hypridle timeout/resume actions on TB323FU while honoring Omarchy's stay-awake toggle
+# and active app inhibitors reported by omarchy-shell idle status.
+set -eu
+
+ACTION="${1:-}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+STAY_AWAKE_FILE="${TB323FU_STAY_AWAKE_FILE:-$STATE_HOME/omarchy/indicators/stay-awake}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+DIM_FLAG="$RUNTIME_DIR/tb323fu-idle-dimmed"
+DPMS_FLAG="$RUNTIME_DIR/tb323fu-idle-dpms-off"
+DRY_RUN="${TB323FU_DRY_RUN:-0}"
+
+is_inhibited() {
+  if [ -f "$STAY_AWAKE_FILE" ]; then
+    return 0
+  fi
+  if [ "${TB323FU_SKIP_SHELL_CHECK:-0}" != "1" ] && command -v omarchy-shell >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    if OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" timeout 1 omarchy-shell idle status 2>/dev/null \
+      | jq -e '.stayAwake == true or ((.appInhibitors // []) | length > 0)' >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+run_or_print() {
+  label="$1"
+  shift
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '%s\n' "$label"
+  else
+    exec "$@"
+  fi
+}
+
+case "$ACTION" in
+  dim)
+    if is_inhibited; then
+      exit 0
+    fi
+    mkdir -p "$RUNTIME_DIR"
+    touch "$DIM_FLAG"
+    run_or_print "dim" brightnessctl -s set 15%
+    ;;
+  undim)
+    if [ -f "$DIM_FLAG" ]; then
+      rm -f "$DIM_FLAG"
+      run_or_print "undim" brightnessctl -r
+    fi
+    ;;
+  dpms-off)
+    if is_inhibited; then
+      exit 0
+    fi
+    mkdir -p "$RUNTIME_DIR"
+    touch "$DPMS_FLAG"
+    run_or_print "dpms-off" /usr/share/omarchy/bin/omarchy-brightness-display off
+    ;;
+  dpms-on)
+    if [ -f "$DPMS_FLAG" ]; then
+      rm -f "$DPMS_FLAG"
+      run_or_print "dpms-on" /usr/share/omarchy/bin/omarchy-brightness-display on
+    fi
+    ;;
+  suspend)
+    if is_inhibited; then
+      exit 0
+    fi
+    run_or_print "suspend" systemctl suspend
+    ;;
+  *)
+    echo "Usage: $0 {dim|undim|dpms-off|dpms-on|suspend}" >&2
+    exit 2
+    ;;
+esac

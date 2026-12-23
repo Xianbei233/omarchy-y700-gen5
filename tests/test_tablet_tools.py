@@ -51,7 +51,10 @@ class TestSourceJson(unittest.TestCase):
             "hyprland",
             "hypridle",
             "quickshell",
-            "kylin-virtual-keyboard",
+            "gtk4",
+            "gtk4-layer-shell",
+            "wtype",
+            "python-gobject",
             "xorg-xwayland",
             "socat",
             "bc",
@@ -229,6 +232,85 @@ class TestChromeAndSwitchWrappers(unittest.TestCase):
             self.assertIn(digest, res3.stdout)
 
 
+class TestFcitx5Osk(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_python_script("tb323fu_fcitx5_osk", BIN / "tb323fu-fcitx5-osk")
+
+    def test_resolve_key_event_letters_and_modifiers(self):
+        self.assertEqual(self.mod.resolve_key_event("a"), (ord("a"), 30 + 8, 0))
+        self.assertEqual(self.mod.resolve_key_event("a", shift=True), (ord("A"), 30 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("a", caps=True), (ord("A"), 30 + 8, 2))
+        self.assertEqual(self.mod.resolve_key_event("a", shift=True, caps=True), (ord("a"), 30 + 8, 3))
+        self.assertEqual(self.mod.resolve_key_event("c", ctrl=True), (ord("c"), 46 + 8, 4))
+        self.assertEqual(self.mod.resolve_key_event("Tab", alt=True), (0xFF09, 15 + 8, 8))
+
+    def test_resolve_key_event_symbols_and_editing(self):
+        self.assertEqual(self.mod.resolve_key_event("@"), (ord("@"), 3 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("#"), (ord("#"), 4 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("!"), (ord("!"), 2 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("_"), (ord("_"), 12 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("1", shift=True), (ord("!"), 2 + 8, 1))
+        self.assertEqual(self.mod.resolve_key_event("BackSpace"), (0xFF08, 14 + 8, 0))
+        self.assertEqual(self.mod.resolve_key_event("Return"), (0xFF0D, 28 + 8, 0))
+        with self.assertRaises(KeyError):
+            self.mod.resolve_key_event("NonExistentKey")
+
+    def test_dbus_xml_declares_virtualkeyboard1_methods(self):
+        xml = self.mod.DBUS_XML
+        self.assertIn('org.fcitx.Fcitx5.VirtualKeyboard1', xml)
+        for method in (
+            "ShowVirtualKeyboard",
+            "HideVirtualKeyboard",
+            "IsVirtualKeyboardVisible",
+            "UpdatePreeditArea",
+            "UpdatePreeditCaret",
+            "UpdateCandidateArea",
+            "NotifyIMActivated",
+            "NotifyIMDeactivated",
+            "NotifyIMListChanged",
+        ):
+            self.assertIn(f'name="{method}"', xml)
+
+    def test_slice_candidates_caps_and_preserves_indices(self):
+        cands = [f"c{i}" for i in range(200)]
+        head = self.mod.slice_candidates(cands, 0)
+        self.assertEqual(len(head), 40)
+        self.assertEqual(head[0], (0, "c0"))
+        self.assertEqual(head[-1], (39, "c39"))
+
+        mid = self.mod.slice_candidates(cands, 100)
+        self.assertEqual(len(mid), 40)
+        self.assertIn((100, "c100"), mid)
+
+        tail = self.mod.slice_candidates(cands, 199)
+        self.assertEqual(len(tail), 40)
+        self.assertEqual(tail[-1], (199, "c199"))
+
+    def test_build_wtype_args_for_modifier_combos(self):
+        self.assertEqual(
+            self.mod.build_wtype_args("c", ctrl=True),
+            ["wtype", "-M", "ctrl", "-k", "c", "-m", "ctrl"],
+        )
+        self.assertEqual(
+            self.mod.build_wtype_args("d", ctrl=True),
+            ["wtype", "-M", "ctrl", "-k", "d", "-m", "ctrl"],
+        )
+        self.assertEqual(
+            self.mod.build_wtype_args("Tab", alt=True),
+            ["wtype", "-M", "alt", "-k", "Tab", "-m", "alt"],
+        )
+        self.assertEqual(
+            self.mod.build_wtype_args("c", shift=True, ctrl=True),
+            ["wtype", "-M", "ctrl", "-M", "shift", "-k", "c", "-m", "shift", "-m", "ctrl"],
+        )
+
+    def test_is_compact_viewport(self):
+        self.assertTrue(self.mod.is_compact_viewport(950, 595))
+        self.assertFalse(self.mod.is_compact_viewport(1520, 952))
+        self.assertFalse(self.mod.is_compact_viewport(952, 1520))
+        self.assertFalse(self.mod.is_compact_viewport(0, 0))
+
+
 class TestPowerAndIdle(unittest.TestCase):
     def test_hypridle_config_has_dim_dpms_and_suspend(self):
         cfg = (TREE / "etc" / "tb323fu" / "hypridle.conf").read_text(encoding="utf-8")
@@ -236,7 +318,40 @@ class TestPowerAndIdle(unittest.TestCase):
         self.assertIn("timeout = 180", cfg)
         self.assertIn("timeout = 300", cfg)
         self.assertIn("omarchy-brightness-display off", cfg)
-        self.assertIn("systemctl suspend", cfg)
+        self.assertIn("tb323fu-idle-action dim", cfg)
+        self.assertIn("tb323fu-idle-action undim", cfg)
+        self.assertIn("tb323fu-idle-action dpms-off", cfg)
+        self.assertIn("tb323fu-idle-action dpms-on", cfg)
+        self.assertIn("tb323fu-idle-action suspend", cfg)
+
+    def test_idle_action_honors_stay_awake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stay_awake = Path(tmp) / "stay-awake"
+            stay_awake.touch()
+            env = dict(
+                os.environ,
+                XDG_RUNTIME_DIR=tmp,
+                TB323FU_STAY_AWAKE_FILE=str(stay_awake),
+                TB323FU_SKIP_SHELL_CHECK="1",
+                TB323FU_DRY_RUN="1",
+            )
+            script = str(BIN / "tb323fu-idle-action")
+            for action in ("dim", "dpms-off", "suspend"):
+                out = subprocess.check_output([script, action], env=env, text=True)
+                self.assertEqual(out.strip(), "")
+            self.assertFalse((Path(tmp) / "tb323fu-idle-dimmed").exists())
+            self.assertFalse((Path(tmp) / "tb323fu-idle-dpms-off").exists())
+
+            stay_awake.unlink()
+            self.assertEqual(subprocess.check_output([script, "dim"], env=env, text=True).strip(), "dim")
+            self.assertTrue((Path(tmp) / "tb323fu-idle-dimmed").exists())
+            self.assertEqual(subprocess.check_output([script, "undim"], env=env, text=True).strip(), "undim")
+            self.assertEqual(subprocess.check_output([script, "undim"], env=env, text=True).strip(), "")
+            self.assertEqual(subprocess.check_output([script, "dpms-off"], env=env, text=True).strip(), "dpms-off")
+            self.assertTrue((Path(tmp) / "tb323fu-idle-dpms-off").exists())
+            self.assertEqual(subprocess.check_output([script, "dpms-on"], env=env, text=True).strip(), "dpms-on")
+            self.assertEqual(subprocess.check_output([script, "dpms-on"], env=env, text=True).strip(), "")
+            self.assertEqual(subprocess.check_output([script, "suspend"], env=env, text=True).strip(), "suspend")
 
     def test_power_button_dry_run_and_debounce(self):
         with tempfile.TemporaryDirectory() as tmp:

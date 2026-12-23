@@ -491,9 +491,10 @@ with open(p, "w", encoding="utf-8") as fh:
 PY
   done
 
-  # Seed fcitx5 profile with English + Chinese Pinyin so kylin-virtual-keyboard works out of the box
+  # Seed fcitx5 profile with English + Chinese Pinyin and PreferKeyEvent=False so
+  # tb323fu-fcitx5-osk commits shifted letters/symbols cleanly under waylandim v2.
   for fdir in /etc/skel/.config/fcitx5 "/home/$TB323FU_USER/.config/fcitx5"; do
-    mkdir -p "$fdir"
+    mkdir -p "$fdir/conf"
     cat > "$fdir/profile" <<PROF
 [Groups/0]
 Name=Default
@@ -511,10 +512,8 @@ Layout=
 [GroupOrder]
 0=Default
 PROF
+    printf "PreferKeyEvent=False\n" > "$fdir/conf/waylandim.conf"
   done
-
-  # Default kylin-virtual-keyboard scale for 8.8-inch display and hide redundant tray icon
-  su -s /bin/sh - "$TB323FU_USER" -c "dbus-run-session -- sh -c 'gsettings set org.ukui.virtualkeyboard virtual-keyboard-scale-factor 65; gsettings set org.ukui.virtualkeyboard tray-icon-show-policy NeverShow'" >/dev/null 2>&1 || true
 
   # Route Google Chrome desktop launcher through tb323fu-google-chrome wrapper
   if [ -f /usr/share/applications/google-chrome.desktop ] && [ -x /usr/bin/tb323fu-google-chrome ]; then

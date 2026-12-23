@@ -1,26 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Toggle visibility of kylin-virtual-keyboard via fcitx5 VirtualKeyboard1 D-Bus on TB323FU.
+# Toggle visibility of tb323fu-fcitx5-osk via fcitx5 VirtualKeyboard1 D-Bus on TB323FU.
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
-export DISPLAY="${DISPLAY:-:0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
 
 mkdir -p "$RUNTIME_DIR"
 touch "$MANUAL_FLAG"
 
-if ! pgrep -x kylin-virtual-k >/dev/null 2>&1 && ! pgrep -f '/usr/bin/kylin-virtual-keyboard' >/dev/null 2>&1; then
-  if [ -x /usr/bin/kylin-virtual-keyboard-xwayland ]; then
-    setsid /usr/bin/kylin-virtual-keyboard-xwayland >/dev/null 2>&1 &
-  elif command -v kylin-virtual-keyboard >/dev/null 2>&1; then
-    setsid env QT_QPA_PLATFORM=xcb kylin-virtual-keyboard >/dev/null 2>&1 &
+if ! busctl --user list --no-legend 2>/dev/null | grep -q '^org\.fcitx\.Fcitx5\.VirtualKeyboard[[:space:]]'; then
+  if [ -x /usr/bin/tb323fu-fcitx5-osk ]; then
+    setsid /usr/bin/tb323fu-fcitx5-osk >/dev/null 2>&1 &
   else
     exit 1
   fi
   i=0
   while [ "$i" -lt 30 ]; do
-    if busctl --user list --no-legend 2>/dev/null | grep -q 'org.fcitx.Fcitx5.VirtualKeyboard'; then
+    if busctl --user list --no-legend 2>/dev/null | grep -q '^org\.fcitx\.Fcitx5\.VirtualKeyboard[[:space:]]'; then
       break
     fi
     sleep 0.1

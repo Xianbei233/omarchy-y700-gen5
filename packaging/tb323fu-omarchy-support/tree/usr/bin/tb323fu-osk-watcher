@@ -1,29 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Watch external keyboard attach/detach on TB323FU and manage kylin-virtual-keyboard (fcitx5).
+# Watch external keyboard attach/detach on TB323FU and manage tb323fu-fcitx5-osk (fcitx5).
 # Manual toggles via tb323fu-osk-toggle take priority until keyboard state changes.
 POLL_S=${TB323FU_OSK_POLL_S:-2}
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
-export DISPLAY="${DISPLAY:-:0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
 MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
 SYS_INPUT_ROOT=${TB323FU_SYS_INPUT_ROOT:-/sys/class/input}
 last=
 
 have_osk() {
-  [ -x /usr/bin/kylin-virtual-keyboard-xwayland ] || command -v kylin-virtual-keyboard >/dev/null 2>&1
+  [ -x /usr/bin/tb323fu-fcitx5-osk ]
 }
 
 start_osk() {
-  if pgrep -f '/usr/bin/kylin-virtual-keyboard' >/dev/null 2>&1; then
+  if pgrep -f '/usr/bin/tb323fu-fcitx5-osk' >/dev/null 2>&1; then
     return 0
   fi
-  if [ -x /usr/bin/kylin-virtual-keyboard-xwayland ]; then
-    setsid /usr/bin/kylin-virtual-keyboard-xwayland >/dev/null 2>&1 &
-  elif command -v kylin-virtual-keyboard >/dev/null 2>&1; then
-    setsid env QT_QPA_PLATFORM=xcb kylin-virtual-keyboard >/dev/null 2>&1 &
-  fi
+  setsid /usr/bin/tb323fu-fcitx5-osk >/dev/null 2>&1 &
 }
 
 keyboard_attached() {
