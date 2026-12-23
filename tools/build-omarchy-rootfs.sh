@@ -193,7 +193,9 @@ if [ ! -x "$TARGET/usr/bin/pacman" ]; then
   (cd "$TARBALL_CACHE" && sed "s|  .*|  $TARBALL_FILE|" "$TARBALL_FILE.md5" | md5sum -c -)
   gnupg_tmp=$(mktemp -d)
   chmod 700 "$gnupg_tmp"
-  GNUPGHOME="$gnupg_tmp" gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$ALARM_KEY"
+  GNUPGHOME="$gnupg_tmp" gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$ALARM_KEY" \
+    || curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$ALARM_KEY" \
+      | GNUPGHOME="$gnupg_tmp" gpg --batch --import
   GNUPGHOME="$gnupg_tmp" gpg --batch --verify "$tb.sig" "$tb"
   rm -rf "$gnupg_tmp"
   bsdtar --exclude='./dev/*' --exclude='dev/*' -xpf "$tb" -C "$TARGET"
@@ -339,11 +341,14 @@ elif [ "${#HEXAGONRPCD_DEBS[@]}" -gt 0 ]; then
     bsdtar -xOf "$deb" 'data.tar*' | bsdtar -xpf - -C "$x"
     [ -d "$x/usr" ] && tar -C "$x" -cf - usr | tar -C "$TARGET" -xpf - --keep-directory-symlink
     [ -d "$x/lib" ] && tar -C "$x" -cf - lib | tar -C "$TARGET" -xpf - --keep-directory-symlink
+    for l in "$x"/usr/lib/aarch64-linux-gnu/libhexagonrpc*; do
+      [ -e "$l" ] && cp -a "$l" "$TARGET/usr/lib/"
+    done
     rm -rf "$x"
   done
   mkdir -p "$TARGET/etc/sysusers.d"
   printf 'u fastrpc - "FastRPC (Hexagon DSP sensors)" /var/lib/fastrpc\n' > "$TARGET/etc/sysusers.d/hexagonrpcd.conf"
-  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service 2>/dev/null || true'
+  run_in_root 'systemd-sysusers && systemctl enable hexagonrpcd.service tb323fu-sensors-tree.service 2>/dev/null || true'
 fi
 
 # 7. Install tb323fu-platform / helper / settings (from Arch pkgs or upstream helper-v* .deb)
@@ -386,14 +391,18 @@ run_in_root '
   for grp in wheel video audio input render seat; do
     getent group "$grp" >/dev/null 2>&1 || groupadd -r "$grp"
   done
+  id alarm >/dev/null 2>&1 && userdel -r alarm 2>/dev/null || true
   if ! id -u "$TB323FU_USER" >/dev/null 2>&1; then
     useradd -m -G wheel,video,audio,input,render,seat -s /usr/bin/fish "$TB323FU_USER"
   else
     usermod -aG wheel,video,audio,input,render,seat "$TB323FU_USER"
   fi
+  printf "%%wheel ALL=(ALL:ALL) ALL\n" > /etc/sudoers.d/10-wheel
+  chmod 440 /etc/sudoers.d/10-wheel
   if [ -n "$TB323FU_PASS" ]; then
     printf "%s:%s\n" "$TB323FU_USER" "$TB323FU_PASS" | chpasswd
   fi
+  passwd -l root >/dev/null 2>&1 || true
 
   if [ -d /etc/skel ]; then
     cp -an /etc/skel/. "/home/$TB323FU_USER/" || true
@@ -439,7 +448,8 @@ run_in_root '
     chronyd.service iio-sensor-proxy.service sshd.service \
     tb323fu-gen-ids.service tb323fu-btaddr.service tb323fu-dsp.service \
     tb323fu-audio.service tb323fu-usb-port.service tb323fu-emergency-key.service \
-    tb323fu-kernel-confirm.service tb323fu-zram.service tb323fu-helperd.service 2>/dev/null || true
+    tb323fu-kernel-confirm.service tb323fu-zram.service tb323fu-helperd.service \
+    tb323fu-sensors-tree.service 2>/dev/null || true
   systemctl --global enable tb323fu-speaker-gain.service 2>/dev/null || true
 
   # Safety masks: rmtfs -s starts the modem and can reset the SoC; disable conflicting units

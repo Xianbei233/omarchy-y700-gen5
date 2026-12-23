@@ -63,6 +63,8 @@
     "python",
     "python-gobject",
     "python-pyudev",
+    "qrtr-git",
+    "rmtfs-git",
     "curl",
     "jq",
     "less",
