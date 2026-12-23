@@ -70,8 +70,13 @@ case "$ACTION" in
     fi
     run_or_print "suspend" systemctl suspend
     ;;
+  post-resume)
+    mkdir -p "$RUNTIME_DIR"
+    date +%s > "$RUNTIME_DIR/tb323fu-last-resume"
+    run_or_print "post-resume" /usr/share/omarchy/bin/omarchy-brightness-display on
+    ;;
   *)
-    echo "Usage: $0 {dim|undim|dpms-off|dpms-on|suspend}" >&2
+    echo "Usage: $0 {dim|undim|dpms-off|dpms-on|suspend|post-resume}" >&2
     exit 2
     ;;
 esac

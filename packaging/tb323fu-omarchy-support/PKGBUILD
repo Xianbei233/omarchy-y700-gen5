@@ -45,7 +45,7 @@ package() {
 
   # Ensure executables carry 0755 permissions
   local _bin
-  for _bin in "${pkgdir}"/usr/bin/*; do
+  for _bin in "${pkgdir}"/usr/bin/* "${pkgdir}"/usr/lib/systemd/system-sleep/*; do
     [ -f "${_bin}" ] && chmod 0755 "${_bin}"
   done
 

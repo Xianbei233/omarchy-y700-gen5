@@ -352,6 +352,7 @@ class TestPowerAndIdle(unittest.TestCase):
         self.assertIn("tb323fu-idle-action dpms-off", cfg)
         self.assertIn("tb323fu-idle-action dpms-on", cfg)
         self.assertIn("tb323fu-idle-action suspend", cfg)
+        self.assertIn("after_sleep_cmd = /usr/bin/tb323fu-idle-action post-resume", cfg)
 
     def test_idle_action_honors_stay_awake(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -381,37 +382,67 @@ class TestPowerAndIdle(unittest.TestCase):
             self.assertEqual(subprocess.check_output([script, "dpms-on"], env=env, text=True).strip(), "dpms-on")
             self.assertEqual(subprocess.check_output([script, "dpms-on"], env=env, text=True).strip(), "")
             self.assertEqual(subprocess.check_output([script, "suspend"], env=env, text=True).strip(), "suspend")
+            self.assertEqual(subprocess.check_output([script, "post-resume"], env=env, text=True).strip(), "post-resume")
+            self.assertTrue((Path(tmp) / "tb323fu-last-resume").read_text(encoding="utf-8").strip().isdigit())
+
+    def test_resume_stamp_hook(self):
+        hook = str(TREE / "usr" / "lib" / "systemd" / "system-sleep" / "tb323fu-resume-stamp")
+        with tempfile.TemporaryDirectory() as tmp:
+            stamp = Path(tmp) / "sys-last-resume"
+            env = dict(os.environ, TB323FU_SYS_RESUME_FILE=str(stamp))
+            subprocess.check_call([hook, "pre", "suspend"], env=env)
+            self.assertFalse(stamp.exists())
+            subprocess.check_call([hook, "post", "suspend"], env=env)
+            self.assertTrue(stamp.read_text(encoding="utf-8").strip().isdigit())
 
     def test_power_button_dry_run_and_debounce(self):
+        script_text = (BIN / "tb323fu-power-button").read_text(encoding="utf-8")
+        self.assertNotIn('"$DISPLAY_BIN" on\n', script_text.split("systemctl suspend")[-1])
+        self.assertNotIn("$RESUME_FILE", script_text.split("systemctl suspend")[-1])
+
         with tempfile.TemporaryDirectory() as tmp:
             fake_hyprctl = Path(tmp) / "hyprctl"
             fake_hyprctl.write_text('#!/bin/sh\necho \'[{"dpmsStatus": false}]\'\n', encoding="utf-8")
             fake_hyprctl.chmod(0o755)
-            out = subprocess.check_output(
-                [str(BIN / "tb323fu-power-button")],
-                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
-                text=True,
+            sys_resume = Path(tmp) / "sys-resume"
+            uptime = Path(tmp) / "uptime"
+            uptime.write_text("500.25 1000.00\n", encoding="utf-8")
+            base_env = dict(
+                os.environ,
+                XDG_RUNTIME_DIR=tmp,
+                TB323FU_SYS_RESUME_FILE=str(sys_resume),
+                TB323FU_UPTIME_FILE=str(uptime),
+                TB323FU_DRY_RUN="1",
+                PATH=f"{tmp}:{os.environ['PATH']}",
             )
+            out = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
             self.assertIn("wake-display", out)
 
             fake_hyprctl.write_text('#!/bin/sh\necho \'[{"dpmsStatus": true}]\'\n', encoding="utf-8")
-            out2 = subprocess.check_output(
-                [str(BIN / "tb323fu-power-button")],
-                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
-                text=True,
-            )
+            out2 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
             self.assertIn("screen-off-and-suspend", out2)
 
-            (Path(tmp) / "tb323fu-last-resume").write_text(
-                subprocess.check_output(["date", "+%s"], text=True),
-                encoding="utf-8",
-            )
-            out3 = subprocess.check_output(
-                [str(BIN / "tb323fu-power-button")],
-                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
-                text=True,
-            )
+            now_s = subprocess.check_output(["date", "+%s"], text=True)
+            # 1) user resume stamp debounce
+            (Path(tmp) / "tb323fu-last-resume").write_text(now_s, encoding="utf-8")
+            out3 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
             self.assertEqual(out3.strip(), "")
+            (Path(tmp) / "tb323fu-last-resume").unlink()
+
+            # 2) systemd system-sleep resume stamp debounce
+            sys_resume.write_text(now_s, encoding="utf-8")
+            out4 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
+            self.assertEqual(out4.strip(), "")
+            sys_resume.unlink()
+
+            # 3) monotonic sleep timestamp debounce (pauses across s2idle)
+            (Path(tmp) / "tb323fu-last-sleep-mono").write_text("499\n", encoding="utf-8")
+            out5 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
+            self.assertEqual(out5.strip(), "")
+
+            uptime.write_text("505.00 1005.00\n", encoding="utf-8")
+            out6 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
+            self.assertIn("screen-off-and-suspend", out6)
 
 
 class TestCheckTabletPreflight(unittest.TestCase):

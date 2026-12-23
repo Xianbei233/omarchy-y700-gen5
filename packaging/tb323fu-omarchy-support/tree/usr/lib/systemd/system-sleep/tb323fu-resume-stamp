@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Stamp wall-clock resume timestamp synchronously before PrepareForSleep(false)
+# wakes hypridle, preventing the wake power-button press from re-suspending.
+set -eu
+
+SYS_RESUME_FILE="${TB323FU_SYS_RESUME_FILE:-/run/tb323fu-last-resume}"
+
+if [ "${1:-}" = "post" ]; then
+  mkdir -p "$(dirname "$SYS_RESUME_FILE")"
+  date +%s > "$SYS_RESUME_FILE"
+  chmod 0644 "$SYS_RESUME_FILE"
+fi

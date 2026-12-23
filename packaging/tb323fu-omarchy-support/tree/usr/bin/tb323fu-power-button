@@ -3,28 +3,60 @@
 # Short power-button press handler for TB323FU:
 #   - DPMS off -> turn display back on
 #   - DPMS on  -> turn display off and enter s2idle suspend
-# Includes a 2-second resume debounce so the wake keypress never re-suspends.
+# Debounces wake keypresses using three independent stamps:
+#   1. /run/tb323fu-last-resume (written synchronously by systemd system-sleep post hook)
+#   2. $XDG_RUNTIME_DIR/tb323fu-last-resume (written by hypridle after_sleep_cmd)
+#   3. $XDG_RUNTIME_DIR/tb323fu-last-sleep-mono (CLOCK_MONOTONIC seconds; pauses during s2idle)
 set -eu
 
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 LOCK_FILE="$RUNTIME_DIR/tb323fu-power-button.lock"
 RESUME_FILE="$RUNTIME_DIR/tb323fu-last-resume"
+SYS_RESUME_FILE="${TB323FU_SYS_RESUME_FILE:-/run/tb323fu-last-resume}"
+SLEEP_MONO_FILE="$RUNTIME_DIR/tb323fu-last-sleep-mono"
+UPTIME_FILE="${TB323FU_UPTIME_FILE:-/proc/uptime}"
 DISPLAY_BIN="/usr/share/omarchy/bin/omarchy-brightness-display"
-DEBOUNCE_S="${TB323FU_POWER_DEBOUNCE_S:-2}"
+DEBOUNCE_S="${TB323FU_POWER_DEBOUNCE_S:-3}"
+
+read_int() {
+  val=$(cat "$1" 2>/dev/null || echo "")
+  case "$val" in
+    ''|*[!0-9]*) return 1 ;;
+    *) printf '%s\n' "$val" ;;
+  esac
+}
+
+read_mono_s() {
+  raw=$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null || echo "")
+  case "$raw" in
+    ''|*[!0-9]*) return 1 ;;
+    *) printf '%s\n' "$raw" ;;
+  esac
+}
+
+is_recent_wall() {
+  file="$1"
+  [ -r "$file" ] || return 1
+  last=$(read_int "$file") || return 1
+  diff=$((now - last))
+  [ "$diff" -ge 0 ] && [ "$diff" -lt "$DEBOUNCE_S" ]
+}
+
+is_recent_mono() {
+  [ -r "$SLEEP_MONO_FILE" ] || return 1
+  last=$(read_int "$SLEEP_MONO_FILE") || return 1
+  now_mono=$(read_mono_s) || return 1
+  diff=$((now_mono - last))
+  [ "$diff" -ge 0 ] && [ "$diff" -lt "$DEBOUNCE_S" ]
+}
 
 mkdir -p "$RUNTIME_DIR"
 exec 9>"$LOCK_FILE"
 flock -n 9 || exit 0
 
 now=$(date +%s)
-if [ -r "$RESUME_FILE" ]; then
-  last=$(cat "$RESUME_FILE" 2>/dev/null || echo 0)
-  case "$last" in
-    ''|*[!0-9]*) last=0 ;;
-  esac
-  if [ $((now - last)) -lt "$DEBOUNCE_S" ]; then
-    exit 0
-  fi
+if is_recent_wall "$SYS_RESUME_FILE" || is_recent_wall "$RESUME_FILE" || is_recent_mono; then
+  exit 0
 fi
 
 dpms="true"
@@ -47,8 +79,9 @@ if [ "${TB323FU_DRY_RUN:-0}" = "1" ]; then
   exit 0
 fi
 
+if now_mono=$(read_mono_s); then
+  printf '%s\n' "$now_mono" > "$SLEEP_MONO_FILE"
+fi
 "$DISPLAY_BIN" off >/dev/null 2>&1 || true
 sleep 0.15
 systemctl suspend
-date +%s > "$RESUME_FILE"
-"$DISPLAY_BIN" on >/dev/null 2>&1 || true
