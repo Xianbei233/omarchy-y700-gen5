@@ -121,7 +121,19 @@ class TestPluginMetadata(unittest.TestCase):
         zh = json.loads((self.plugin / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
         en = json.loads((self.plugin / "i18n" / "en.json").read_text(encoding="utf-8"))
         self.assertEqual(set(zh.keys()), set(en.keys()))
-        for key in ("android_confirm", "ledring", "led_off", "settings", "rotate_locked", "rotate_auto"):
+        for key in (
+            "android_confirm",
+            "ledring",
+            "led_off",
+            "settings",
+            "rotate_locked",
+            "rotate_auto",
+            "win_actions",
+            "win_apps",
+            "win_float",
+            "win_fullscreen",
+            "win_close",
+        ):
             self.assertIn(key, zh)
 
     def test_qml_has_no_reserved_property_collisions_or_idle_timers(self):
@@ -141,6 +153,10 @@ class TestPluginMetadata(unittest.TestCase):
                 model_expr.startswith("["),
                 f"Inline Repeater model risks destroying delegates mid-click: {model_expr}",
             )
+        for legacy in ("dispatch togglefloating", "dispatch fullscreen 0", "dispatch killactive"):
+            self.assertNotIn(legacy, qml)
+        for lua_dsp in ("hl.dsp.window.float", "hl.dsp.window.fullscreen", "hl.dsp.window.close"):
+            self.assertIn(lua_dsp, qml)
 
 
 class TestAutorotate(unittest.TestCase):
@@ -476,6 +492,66 @@ class TestPowerAndIdle(unittest.TestCase):
             uptime.write_text("505.00 1005.00\n", encoding="utf-8")
             out6 = subprocess.check_output([str(BIN / "tb323fu-power-button")], env=base_env, text=True)
             self.assertIn("screen-off-and-suspend", out6)
+
+
+class TestTouchGestures(unittest.TestCase):
+    def test_hypr_tablet_lua_loads_hyprgrass_conditionally(self):
+        lua = (TREE / "usr" / "share" / "tb323fu-omarchy" / "hypr-tablet.lua").read_text(encoding="utf-8")
+        self.assertIn("workspace_swipe_cancel_ratio = 0.15", lua)
+        self.assertIn('local hyprgrass_so = "/usr/lib/tb323fu-omarchy/hyprgrass.so"', lua)
+        self.assertIn("io.open(hyprgrass_so, \"r\")", lua)
+        self.assertIn("if hl.plugin and hl.plugin.hyprgrass then", lua)
+        self.assertIn("tb323fu-hyprgrass-extras.lua", lua)
+        for token in (
+            'kind = "swipe", fingers = 3, direction = "horizontal"',
+            'kind = "edge", origin = "down", direction = "horizontal"',
+            'kind = "edge", origin = "down", direction = "up"',
+            'kind = "edge", origin = "up", direction = "down"',
+            'kind = "edge", origin = "left", direction = "vertical"',
+            'kind = "edge", origin = "right", direction = "vertical"',
+            'kind = "swipe", fingers = 3, direction = "up"',
+            'kind = "swipe", fingers = 3, direction = "down"',
+            'kind = "tap", fingers = 3',
+            'kind = "longpress", fingers = 3',
+            'kind = "swipe", fingers = 4, direction = "down"',
+            'kind = "swipe", fingers = 4, direction = "up"',
+            'kind = "swipe", fingers = 4, direction = "left"',
+            'kind = "swipe", fingers = 4, direction = "right"',
+            "extras.brightness_action",
+            "extras.volume_action",
+            "omarchy-shell omarchy.dock apps",
+            "omarchy-hyprland-window-minimize",
+        ):
+            self.assertIn(token, lua)
+        self.assertNotIn("hypr-osk", lua.split("do NOT load hypr-osk")[-1])
+
+    def test_hyprgrass_extras_lua_is_non_blocking_and_explicit(self):
+        extras = (
+            TREE / "usr" / "share" / "tb323fu-omarchy" / "tb323fu-hyprgrass-extras.lua"
+        ).read_text(encoding="utf-8")
+        self.assertIn("function M.brightness_action", extras)
+        self.assertIn("function M.volume_action", extras)
+        self.assertIn("local increase = flip and (delta < 0) or (delta > 0)", extras)
+        self.assertIn(">&1 &", extras)
+        self.assertIn("--limit %.2f", extras)
+        self.assertIn("--min-value=%s", extras)
+
+    def test_lisgd_wrapper_skips_when_hyprgrass_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_so = Path(tmp) / "hyprgrass.so"
+            fake_so.touch()
+            res = subprocess.run(
+                [str(BIN / "tb323fu-touch-gestures")],
+                env=dict(
+                    os.environ,
+                    HYPRLAND_INSTANCE_SIGNATURE="test",
+                    TB323FU_HYPRGRASS_SO=str(fake_so),
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, "")
 
 
 class TestCheckTabletPreflight(unittest.TestCase):

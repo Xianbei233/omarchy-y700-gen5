@@ -61,7 +61,126 @@ hl.config({
     resize_on_border = true,
     extend_border_grab_area = 24,
   },
+  gestures = {
+    workspace_swipe_cancel_ratio = 0.15,
+  },
 })
+
+-- Native Hyprland touchscreen gestures via hyprgrass-0.57 (optional).
+-- Keeps native 1-finger browser/app scrolling intact (do NOT load hypr-osk).
+local hyprgrass_so = "/usr/lib/tb323fu-omarchy/hyprgrass.so"
+local hg_fh = io.open(hyprgrass_so, "r")
+if hg_fh then
+  hg_fh:close()
+  if hl.plugin and type(hl.plugin.load) == "function" then
+    hl.plugin.load(hyprgrass_so)
+  end
+end
+
+if hl.plugin and hl.plugin.hyprgrass then
+  hl.config({
+    plugin = {
+      hyprgrass = {
+        sensitivity = 3.5,
+        long_press_delay = 400,
+        resize_on_border_long_press = true,
+        edge_margin = 20,
+      },
+    },
+  })
+
+  local hg = hl.plugin.hyprgrass
+  local extras_path = "/usr/share/tb323fu-omarchy/tb323fu-hyprgrass-extras.lua"
+  local extras_fh = io.open(extras_path, "r")
+  local extras = nil
+  if extras_fh then
+    extras_fh:close()
+    extras = dofile(extras_path)
+  end
+
+  -- Workspace navigation (3-finger horizontal or bottom edge horizontal).
+  hg.gesture({
+    pattern = { kind = "swipe", fingers = 3, direction = "horizontal" },
+    action = "workspace",
+  })
+  hg.gesture({
+    pattern = { kind = "edge", origin = "down", direction = "horizontal" },
+    action = "workspace",
+  })
+
+  -- Edge launchers: 1-finger bottom-up = OSK, 2-finger bottom-up = App Grid, top-down = Menu.
+  hg.bind({
+    pattern = { kind = "edge", origin = "down", direction = "up" },
+    action = hl.dsp.exec_cmd("/usr/bin/tb323fu-osk-toggle"),
+  })
+  hg.bind({
+    pattern = { kind = "edge", origin = "down", direction = "up", fingers = 2 },
+    action = hl.dsp.exec_cmd("omarchy-shell omarchy.dock apps"),
+  })
+  hg.bind({
+    pattern = { kind = "edge", origin = "up", direction = "down" },
+    action = hl.dsp.global("omarchy:menu.root"),
+  })
+
+  -- Live edge sliders: left edge = brightness, right edge = volume (swipe UP to increase).
+  if extras then
+    hg.gesture({
+      pattern = { kind = "edge", origin = "left", direction = "vertical" },
+      action = extras.brightness_action({
+        direction = "vertical",
+        min_value = 2,
+        flip = true,
+        throttle_ms = 60,
+      }),
+    })
+    hg.gesture({
+      pattern = { kind = "edge", origin = "right", direction = "vertical" },
+      action = extras.volume_action({
+        direction = "vertical",
+        max_volume = 1.0,
+        flip = true,
+        throttle_ms = 60,
+      }),
+    })
+  end
+
+  -- 3-finger window/shell controls.
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 3, direction = "up" },
+    action = hl.dsp.exec_cmd("omarchy-shell omarchy.dock apps"),
+  })
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 3, direction = "down" },
+    action = hl.dsp.exec_cmd("omarchy-hyprland-window-minimize"),
+  })
+  hg.bind({
+    pattern = { kind = "tap", fingers = 3 },
+    action = hl.dsp.window.float({ action = "toggle" }),
+  })
+  hg.bind({
+    pattern = { kind = "longpress", fingers = 3 },
+    action = hl.dsp.window.drag(),
+    mouse = true,
+  })
+
+  -- 4-finger window management.
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 4, direction = "down" },
+    action = hl.dsp.window.close(),
+  })
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 4, direction = "up" },
+    action = hl.dsp.window.fullscreen({ mode = "fullscreen" }),
+  })
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 4, direction = "left" },
+    action = hl.dsp.window.move({ workspace = "r-1" }),
+  })
+  hg.bind({
+    pattern = { kind = "swipe", fingers = 4, direction = "right" },
+    action = hl.dsp.window.move({ workspace = "r+1" }),
+  })
+end
 
 -- Power button toggles screen off / s2idle sleep instead of opening the system menu.
 o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button", { locked = true })

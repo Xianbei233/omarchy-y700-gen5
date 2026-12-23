@@ -11,6 +11,7 @@
 | 内核 / 硬件驱动 / 双系统引导 | **[tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)**（`kernel-t72` + `helper-v0.4.14`） | 免解 BL（`efisp` GBL）+ `boot_a`/`boot_b` + `PARTLABEL` 多系统引导；不复用 `erhai` 的 `fastbootd`、AVB 三件套或 `erhai-switch` |
 | 桌面环境 / 包装配 | **[omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)** 思路 + 官方 `omarchy-4.6.2-1` | 默认 `global` 区域（可选 `--region cn`），`pkgs.omarchy.org/stable/aarch64` 与 `arm-stable-mirror.omarchy.org` 优先（`.cn` 兜底），`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` |
 | 平板交互与细节 | **[Y700-Next](https://github.com/bobsixsixsix-boop/Y700-Next)** 实机经验 | 亮屏方向 `undefined` 过滤防抖、Chrome 触控与 Wayland IME 单命令包装、平板快捷控制中心（OSK、旋转锁、刷新率、性能、旁路充电、双击亮屏、手电筒、切回 Android） |
+| 触控手势与窗口控制 | **[horriblename/hyprgrass](https://github.com/horriblename/hyprgrass)**（`hl-0.57.0`）+ **[WayfireWM/wf-touch](https://github.com/WayfireWM/wf-touch)** | 原生 Hyprland 0.57.2 多指/边缘触控手势（保留单指原生滚动，不加载 `hypr-osk`），边缘滑动实时调节亮度/音量 |
 | 触控虚拟键盘与中文输入 | 自研 `tb323fu-fcitx5-osk` + **[fcitx5](https://github.com/fcitx/fcitx5)** / **[fcitx5-rime](https://github.com/fcitx/fcitx5-rime)** | 原生 Wayland Overlay 键盘（GTK4 + `gtk4-layer-shell`），支持底部全宽 / 可拖动缩放悬浮小键盘、`wtype` 组合键与万象拼音（`rime-wanxiang`） |
 
 ## 与 OPPO Pad 4 Pro（`erhai`）的关键差异
@@ -38,6 +39,7 @@
 │               ├── lib/systemd/system-sleep/ # tb323fu-resume-stamp 同步唤醒时间戳钩子
 │               └── share/                  # hypr-tablet.lua、.desktop、Quickshell 插件
 ├── tools/
+│   ├── build-hyprgrass.sh                  # 构建固定提交的 hyprgrass-0.57 插件（含 wf-touch）
 │   ├── build-support-pkg.sh                # 一键构建 tb323fu-omarchy-support .pkg.tar.zst
 │   ├── build-omarchy-rootfs.sh             # 构建 TB323FU Omarchy 4.6.2 aarch64 rootfs
 │   ├── check-tablet.sh                     # 宿主机与平板只读预检
@@ -49,7 +51,13 @@
 ## 已实机验证的平板适配特性
 
 - **原生 Wayland Overlay 虚拟键盘（`tb323fu-fcitx5-osk`）**：基于 GTK4 + `Gtk4LayerShell`（`Layer.OVERLAY` + `KeyboardMode.NONE` + `set_focusable(False)`），重新显示时自动置顶到 Omarchy 全屏 `omarchy-keyboard-panel` 上方，点击输入 Wi-Fi 密码不会误关弹窗。支持 **`浮` / `底`** 一键切换底部全宽与圆角悬浮小键盘（`⠿` 拖动、`−`/`+` 调节宽度 `340–860px`、自动切换紧凑/迷你密度，记忆至 `~/.config/tb323fu/osk.json`）。通过 Fcitx5 `VirtualKeyboard1` D-Bus 协议工作（配合 `waylandim.conf` 的 `PreferKeyEvent=False` 提交大写与符号，`Ctrl`/`Alt` 组合键通过 `wtype` 发送），内置 ABC / 符号 / Fn 三页与退格长按连发，支持 Fcitx5 拼音与 `fcitx5-rime`（含万象拼音 `rime-wanxiang` + `.gram` 语法模型）。
-- **Quickshell 顶栏插件 `tb323fu.tablet-controls`**：按需调用 `tb323fu-ctl --json status`（未展开时不启动轮询定时器），集成屏幕键盘开关、旋转锁、刷新率（`90 / 120 / 144 / 164 Hz`）、性能模式、相机背灯 `aw22127` 五档模式、旁路充电、双击亮屏（`spi0.0`）、手电筒（`white:flash`）、`tb323fu-settings` 快捷入口以及二次确认切回 Android。
+- **Quickshell 顶栏插件 `tb323fu.tablet-controls`**：按需调用 `tb323fu-ctl --json status`（未展开时不启动轮询定时器），顶部内置「窗口操作」四键（应用、浮动、全屏、关闭），并集成屏幕键盘开关、旋转锁、刷新率（`90 / 120 / 144 / 164 Hz`）、性能模式、相机背灯 `aw22127` 五档模式、旁路充电、双击亮屏（`spi0.0`）、手电筒（`white:flash`）、`tb323fu-settings` 快捷入口以及二次确认切回 Android。
+- **原生触控手势（`hyprgrass-0.57` + `tb323fu-hyprgrass-extras.lua`）**：当 `/usr/lib/tb323fu-omarchy/hyprgrass.so` 存在时由 `hypr-tablet.lua` 自动加载（保留浏览器/应用原生单指滚动，不加载 `hypr-osk`），并让 `tb323fu-touch-gestures`（`lisgd` 兜底）自动退出避免重复触发：
+  - **工作区切换**：三指左右滑 / 底部边缘左右滑
+  - **边缘快捷**：底部单指上滑（屏幕键盘）、底部双指上滑（应用抽屉）、顶部下拉（Omarchy 菜单）
+  - **边缘无极调节**（非阻塞异步执行，上滑增大 / 下滑减小）：左侧边缘上下滑（亮度）、右侧边缘上下滑（音量）
+  - **三指操作**：上滑（应用抽屉）、下滑（最小化到 Dock）、轻点（切换浮动并显示 `hyprbars` 标题栏按钮）、长按（拖动窗口）
+  - **四指操作**：下滑（关闭窗口）、上滑（全屏）、左右滑（移至相邻工作区）
 - **自动旋转（`tb323fu-hypr-autorotate`）**：适配 Hyprland 0.57.2 Lua IPC（`hyprctl eval`），实机确认四向映射（`normal=0`、`left-up=1`、`bottom-up=2`、`right-up=3`），支持唤醒瞬间 `undefined` 过滤、`350 ms` 防抖以及 `iio-sensor-proxy` 重启后自动重订阅；快捷键 `SUPER+SHIFT+R` 锁定方向。
 - **电源键与自动熄屏 / 休眠（`hypridle` + `tb323fu-idle-action` + `tb323fu-power-button` + `tb323fu-resume-stamp`）**：空闲 `120s` 调暗 → `180s` 关闭屏幕（DPMS off）→ `300s` 进入 `s2idle` 休眠，并实时尊重 Omarchy「禁止休眠（`stay-awake`）」开关及应用防休眠抑制器；短按电源键在熄屏与亮屏间切换，通过 `systemd-sleep` `post` 钩子 + `hypridle` `after_sleep_cmd` + 单调时钟三重防抖避免唤醒按键立刻再次熄屏。
 - **USB 网卡直连（`usb0`）**：通过 `systemd-networkd` 在 `192.168.7.2/24` 提供 DHCP（`EmitDNS=no`、`EmitRouter=no`，NetworkManager 设为 unmanaged），即插即用 SSH 维护与救援。
@@ -80,7 +88,7 @@ omarchy plugin validate packaging/tb323fu-omarchy-support/tree/usr/share/tb323fu
 - **`hexagonrpcd`（传感器 DSP）**：Arch Linux ARM 官方仓库未打包，构建脚本支持通过 `--hexagonrpcd-from` 或 `--hexagonrpcd-deb` 注入 Debian arm64 产物；未注入时自动旋转无法获取加速度计读数。
 - **双系统 `_a` 槽位要求**：上游 `tb323fu-linux` 的 `install.sh` 要求 Android 位于 `_a` 槽，详见 [docs/FLASHING.md](docs/FLASHING.md)。
 - **万象拼音词库（可选）**：`source.json` 已包含 `fcitx5-rime`，万象词库（`rime-wanxiang` + `wanxiang-lts-zh-hans.gram`）与 Rime 用户配置需按个人方案在用户空间部署。
-- **触控手势（可选）**：`tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
+- **触控手势（可选）**：运行 `./tools/build-hyprgrass.sh` 在设备端构建 `/usr/lib/tb323fu-omarchy/hyprgrass.so`（需要 `meson`、`ninja`、`glm`）；未安装 `hyprgrass.so` 时，`tb323fu-touch-gestures` 保留 `lisgd` 兜底并在未安装 `lisgd` 时优雅退出。
 
 ## 致谢（Acknowledgements）
 
@@ -93,6 +101,7 @@ omarchy plugin validate packaging/tb323fu-omarchy-support/tree/usr/share/tb323fu
 - **[fcitx/fcitx5](https://github.com/fcitx/fcitx5)**、**[fcitx/fcitx5-rime](https://github.com/fcitx/fcitx5-rime)**、**[rime/librime](https://github.com/rime/librime)**、**[amzxyz/rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)** 与 **[amzxyz/RIME-LMDG](https://github.com/amzxyz/RIME-LMDG)** — Fcitx5 Wayland 输入法（`zwp_input_method_v2`）、`VirtualKeyboard1` D-Bus 协议、Rime 引擎以及万象拼音词库与语法模型。
 - **[wmww/gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell)** 与 **[atx/wtype](https://github.com/atx/wtype)** — 为 `tb323fu-fcitx5-osk` 提供 Wayland `wlr-layer-shell` Overlay 绑定与 `zwp_virtual_keyboard_v1` 组合键发送能力。
 - **[hyprwm/Hyprland](https://github.com/hyprwm/Hyprland)**、**[hyprwm/hypridle](https://github.com/hyprwm/hypridle)**、**[quickshell-mirror/quickshell](https://github.com/quickshell-mirror/quickshell)** 与 **[Arch Linux ARM](https://archlinuxarm.org/)** — Wayland 合成器、空闲守护进程、Shell 框架与 `aarch64` 基础系统。
+- **[horriblename/hyprgrass](https://github.com/horriblename/hyprgrass)**（`hl-0.57.0`）、**[WayfireWM/wf-touch](https://github.com/WayfireWM/wf-touch)** 与 **[ekollof/omarchy-osk](https://github.com/ekollof/omarchy-osk)**（`vendor/hyprgrass-0.57` 固定版本） — Hyprland 0.57.2 原生多指/边缘触控手势引擎与实时亮度/音量手势接口参考。
 - **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox** — `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具。
 
 ## 许可

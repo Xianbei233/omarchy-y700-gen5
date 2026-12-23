@@ -25,5 +25,8 @@
 7. **[hyprwm/Hyprland](https://github.com/hyprwm/Hyprland)**、**[hyprwm/hypridle](https://github.com/hyprwm/hypridle)**、**[quickshell-mirror/quickshell](https://github.com/quickshell-mirror/quickshell)** 与 **[Arch Linux ARM](https://archlinuxarm.org/)**
    - 提供 Wayland 合成器、空闲守护进程、Quickshell 桌面框架与 `aarch64` 基础系统。
 
-8. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
+8. **[horriblename/hyprgrass](https://github.com/horriblename/hyprgrass)**（`hl-0.57.0`，commit `8ca1af717d5b4ea1215a781df52bcef02d7b15e6`）、**[WayfireWM/wf-touch](https://github.com/WayfireWM/wf-touch)**（commit `8974eb0f6a65464b63dd03b842795cb441fb6403`）与 **[ekollof/omarchy-osk](https://github.com/ekollof/omarchy-osk)**（`vendor/hyprgrass-0.57` 版本固定）
+   - 提供 Hyprland 0.57.2 原生多指与边缘触控手势插件及 Lua 实时手势（亮度/音量）参考实现（本仓库仅提供构建脚本 `tools/build-hyprgrass.sh` 与异步包装 `tb323fu-hyprgrass-extras.lua`，未内置或加载 `hypr-osk`）。
+
+9. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
    - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。

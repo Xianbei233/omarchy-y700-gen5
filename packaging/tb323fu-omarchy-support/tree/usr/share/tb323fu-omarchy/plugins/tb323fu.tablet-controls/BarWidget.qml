@@ -19,9 +19,39 @@ BarWidget {
   property string ledMode: "off"
   property string perfProfile: "balanced"
 
+  readonly property var winActionIds: ["apps", "float", "fullscreen", "close"]
   readonly property var tileIds: ["osk", "rotate", "refresh", "torch", "bypass", "dt2w"]
   readonly property var ledModeIds: ["off", "charge", "solid", "breathe", "rainbow"]
   readonly property var perfIds: ["power-saver", "balanced", "performance"]
+
+  function winActionGlyph(id) {
+    if (id === "apps") return "󰀻"
+    if (id === "float") return "󰖲"
+    if (id === "fullscreen") return "󰊓"
+    if (id === "close") return "󰅖"
+    return "󰖯"
+  }
+
+  function winActionLabel(id) {
+    if (id === "apps") return strings.t("win_apps")
+    if (id === "float") return strings.t("win_float")
+    if (id === "fullscreen") return strings.t("win_fullscreen")
+    if (id === "close") return strings.t("win_close")
+    return id
+  }
+
+  function triggerWinAction(id) {
+    root.close()
+    if (id === "apps") {
+      root.execCmd("omarchy-shell omarchy.dock apps")
+    } else if (id === "float") {
+      root.execCmd("hyprctl dispatch 'hl.dsp.window.float({ action = \"toggle\" })'")
+    } else if (id === "fullscreen") {
+      root.execCmd("hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = \"fullscreen\" })'")
+    } else if (id === "close") {
+      root.execCmd("hyprctl dispatch 'hl.dsp.window.close()'")
+    }
+  }
 
   function close() {
     popupOpen = false
@@ -209,6 +239,68 @@ BarWidget {
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle
         font.bold: true
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: "󰖯 " + strings.t("win_actions")
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Repeater {
+          model: root.winActionIds
+
+          delegate: BorderSurface {
+            required property var modelData
+            readonly property string actionId: String(modelData)
+            width: Math.floor((column.width - Style.space(18)) / 4)
+            height: Style.space(36)
+            radius: Style.spacing.labelGap
+            color: winArea.containsMouse
+              ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+            borderSpec: Border.controlSpec(
+              winArea.containsMouse ? "hover" : "normal",
+              Commons.Color.popups.text,
+              Commons.Color.accent
+            )
+
+            Row {
+              anchors.centerIn: parent
+              spacing: Style.space(4)
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.winActionGlyph(actionId)
+                color: Commons.Color.popups.text
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.winActionLabel(actionId)
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+
+            MouseArea {
+              id: winArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.triggerWinAction(actionId)
+            }
+          }
+        }
       }
 
       Grid {

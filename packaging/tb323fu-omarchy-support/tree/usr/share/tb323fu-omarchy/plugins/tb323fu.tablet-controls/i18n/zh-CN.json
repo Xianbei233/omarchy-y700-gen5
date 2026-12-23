@@ -1,6 +1,11 @@
 {
   "tooltip": "TB323FU 平板控制",
   "title": "TB323FU 平板控制",
+  "win_actions": "窗口操作",
+  "win_apps": "应用",
+  "win_float": "浮动",
+  "win_fullscreen": "全屏",
+  "win_close": "关闭",
   "osk": "屏幕键盘",
   "rotate": "旋转锁",
   "rotate_locked": "旋转已锁",

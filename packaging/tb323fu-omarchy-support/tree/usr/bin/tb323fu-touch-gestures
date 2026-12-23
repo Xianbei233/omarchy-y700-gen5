@@ -5,6 +5,10 @@
 if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
   exit 0
 fi
+# Skip lisgd fallback when native hyprgrass plugin is installed to avoid duplicate triggers.
+if [ -f "${TB323FU_HYPRGRASS_SO:-/usr/lib/tb323fu-omarchy/hyprgrass.so}" ]; then
+  exit 0
+fi
 if ! command -v lisgd >/dev/null 2>&1; then
   exit 0
 fi

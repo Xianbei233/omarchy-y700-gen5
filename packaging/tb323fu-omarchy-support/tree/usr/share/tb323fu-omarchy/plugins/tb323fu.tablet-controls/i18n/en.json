@@ -1,6 +1,11 @@
 {
   "tooltip": "TB323FU Tablet Controls",
   "title": "TB323FU Tablet Controls",
+  "win_actions": "Window",
+  "win_apps": "Apps",
+  "win_float": "Float",
+  "win_fullscreen": "Full",
+  "win_close": "Close",
   "osk": "Keyboard",
   "rotate": "Rotation Lock",
   "rotate_locked": "Rot. Locked",
