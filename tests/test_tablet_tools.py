@@ -45,6 +45,9 @@ class TestSourceJson(unittest.TestCase):
             "omarchy",
             "omarchy-settings",
             "omarchy-keyring",
+            "omarchy-screensaver",
+            "xdg-terminal-exec",
+            "bluez-tools",
             "hyprland",
             "quickshell",
             "squeekboard",
@@ -77,13 +80,26 @@ class TestPluginMetadata(unittest.TestCase):
         zh = json.loads((self.plugin / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
         en = json.loads((self.plugin / "i18n" / "en.json").read_text(encoding="utf-8"))
         self.assertEqual(set(zh.keys()), set(en.keys()))
-        self.assertIn("android_confirm", zh)
+        for key in ("android_confirm", "ledring", "led_off", "settings", "rotate_locked", "rotate_auto"):
+            self.assertIn(key, zh)
 
     def test_qml_has_no_reserved_property_collisions_or_idle_timers(self):
         qml = (self.plugin / "BarWidget.qml").read_text(encoding="utf-8")
         for forbidden in ("property int state", "property bool visible", "property bool enabled", "Timer {"):
             self.assertNotIn(forbidden, qml)
         self.assertIn("import qs.Commons as Commons", qml)
+        self.assertIn("import Quickshell.Io", qml)
+
+    def test_qml_repeater_models_are_static_ids(self):
+        import re
+
+        qml = (self.plugin / "BarWidget.qml").read_text(encoding="utf-8")
+        for match in re.finditer(r"Repeater\s*\{[^}]*model\s*:\s*([^\n]+)", qml, re.DOTALL):
+            model_expr = match.group(1).strip()
+            self.assertFalse(
+                model_expr.startswith("["),
+                f"Inline Repeater model risks destroying delegates mid-click: {model_expr}",
+            )
 
 
 class TestAutorotate(unittest.TestCase):
@@ -97,18 +113,18 @@ class TestAutorotate(unittest.TestCase):
             self.assertIsNone(self.mod.orientation_to_transform(val, self.cfg))
 
     def test_orientation_mapping(self):
-        self.assertEqual(self.mod.orientation_to_transform("normal", self.cfg), 1)
-        self.assertEqual(self.mod.orientation_to_transform("right-up", self.cfg), 0)
-        self.assertEqual(self.mod.orientation_to_transform("bottom-up", self.cfg), 3)
-        self.assertEqual(self.mod.orientation_to_transform("left-up", self.cfg), 2)
+        self.assertEqual(self.mod.orientation_to_transform("normal", self.cfg), 0)
+        self.assertEqual(self.mod.orientation_to_transform("right-up", self.cfg), 1)
+        self.assertEqual(self.mod.orientation_to_transform("bottom-up", self.cfg), 2)
+        self.assertEqual(self.mod.orientation_to_transform("left-up", self.cfg), 3)
 
-    def test_batch_updates_monitor_touch_and_tablet(self):
-        batch = self.mod.build_hyprctl_batch("DSI-1", 3, scale=2, width=1904, height=3040, refresh=120)
-        self.assertIn("keyword monitor DSI-1,1904x3040@120,auto,2,transform,3", batch)
-        self.assertIn("keyword input:touchdevice:output DSI-1", batch)
-        self.assertIn("keyword input:touchdevice:transform 3", batch)
-        self.assertIn("keyword input:tablet:output DSI-1", batch)
-        self.assertIn("keyword input:tablet:transform 3", batch)
+    def test_eval_updates_monitor_touch_and_tablet(self):
+        expr = self.mod.build_hyprctl_eval("DSI-1", 3, scale=2, width=1904, height=3040, refresh=120)
+        self.assertIn('hl.monitor({ output = "DSI-1", mode = "1904x3040@120", position = "auto", scale = 2, transform = 3 })', expr)
+        self.assertIn('touchdevice = { output = "DSI-1", transform = 3 }', expr)
+        self.assertIn('tablet = { output = "DSI-1", transform = 3 }', expr)
+        with self.assertRaises(ValueError):
+            self.mod.build_hyprctl_eval('DSI-1";os.execute("id")', 0)
 
     def test_lock_file_blocks_rotation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,7 +159,10 @@ class TestRefreshCycle(unittest.TestCase):
 
     def test_preserves_scale_and_transform(self):
         cmd = self.mod.build_monitor_cmd("DSI-1", 1904, 3040, 144, 2, 3)
-        self.assertEqual(cmd, "keyword monitor DSI-1,1904x3040@144,auto,2,transform,3")
+        self.assertEqual(
+            cmd,
+            'hl.monitor({ output = "DSI-1", mode = "1904x3040@144", position = "auto", scale = 2, transform = 3 })',
+        )
 
 
 class TestChromeAndSwitchWrappers(unittest.TestCase):

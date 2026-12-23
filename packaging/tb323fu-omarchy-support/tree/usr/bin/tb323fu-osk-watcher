@@ -4,12 +4,20 @@
 # Manual toggles via tb323fu-osk-toggle take priority until keyboard state changes.
 POLL_S=${TB323FU_OSK_POLL_S:-2}
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
 MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
 SYS_INPUT_ROOT=${TB323FU_SYS_INPUT_ROOT:-/sys/class/input}
 last=
 
 have_osk() {
   command -v squeekboard >/dev/null 2>&1
+}
+
+set_osk_enabled() {
+  if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled "$1" >/dev/null 2>&1 || true
+  fi
 }
 
 keyboard_attached() {
@@ -41,9 +49,11 @@ while :; do
     rm -f "$MANUAL_FLAG"
     case "$cur" in
       attached)
-        pkill -x squeekboard 2>/dev/null || true
+        busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b false >/dev/null 2>&1 || true
+        set_osk_enabled false
         ;;
       detached)
+        set_osk_enabled true
         if have_osk && ! pgrep -x squeekboard >/dev/null 2>&1; then
           setsid squeekboard >/dev/null 2>&1 &
         fi

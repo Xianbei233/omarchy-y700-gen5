@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -14,7 +15,13 @@ BarWidget {
   property bool bypassActive: false
   property bool dt2wActive: false
   property bool torchActive: false
+  property bool rotateLocked: false
+  property string ledMode: "off"
   property string perfProfile: "balanced"
+
+  readonly property var tileIds: ["osk", "rotate", "refresh", "torch", "bypass", "dt2w"]
+  readonly property var ledModeIds: ["off", "charge", "solid", "breathe", "rainbow"]
+  readonly property var perfIds: ["power-saver", "balanced", "performance"]
 
   function close() {
     popupOpen = false
@@ -24,6 +31,137 @@ BarWidget {
   function execCmd(cmd) {
     if (root.bar) {
       root.bar.run(cmd)
+    }
+  }
+
+  function refreshHardware() {
+    if (!statusProc.running) {
+      statusProc.running = true
+    }
+  }
+
+  function applyStatusOutput(raw) {
+    var text = String(raw || "")
+    var parts = text.split("___LOCK___")
+    if (parts.length > 1) {
+      root.rotateLocked = parts[1].indexOf("locked") !== -1
+    }
+    var jsonText = parts[0].trim()
+    if (!jsonText) return
+    try {
+      var data = JSON.parse(jsonText)
+      if (data.Battery && typeof data.Battery.Bypass === "boolean") {
+        root.bypassActive = data.Battery.Bypass
+      }
+      if (data.Torch && typeof data.Torch.On === "boolean") {
+        root.torchActive = data.Torch.On
+      }
+      if (data.Touch && typeof data.Touch.TapToWake === "boolean") {
+        root.dt2wActive = data.Touch.TapToWake
+      }
+      if (data.LedRing && typeof data.LedRing.Mode === "string") {
+        root.ledMode = data.LedRing.Mode
+      }
+      if (data.Gpu && typeof data.Gpu.Profile === "string") {
+        root.perfProfile = data.Gpu.Profile
+      }
+    } catch (e) {
+      // Ignore transient parse errors if helperd is restarting
+    }
+  }
+
+  function tileGlyph(id) {
+    if (id === "osk") return "󰌓"
+    if (id === "rotate") return root.rotateLocked ? "󰑴" : "󰑵"
+    if (id === "refresh") return "󰑐"
+    if (id === "torch") return "󰉄"
+    if (id === "bypass") return "󰂄"
+    if (id === "dt2w") return "󰝁"
+    return "󰓶"
+  }
+
+  function tileLabel(id) {
+    if (id === "osk") return strings.t("osk")
+    if (id === "rotate") return root.rotateLocked ? strings.t("rotate_locked") : strings.t("rotate_auto")
+    if (id === "refresh") return strings.t("refresh")
+    if (id === "torch") return root.torchActive ? strings.t("torch_off") : strings.t("torch_on")
+    if (id === "bypass") return root.bypassActive ? strings.t("bypass_off") : strings.t("bypass_on")
+    if (id === "dt2w") return root.dt2wActive ? strings.t("dt2w_off") : strings.t("dt2w_on")
+    return id
+  }
+
+  function tileActive(id) {
+    if (id === "rotate") return root.rotateLocked
+    if (id === "torch") return root.torchActive
+    if (id === "bypass") return root.bypassActive
+    if (id === "dt2w") return root.dt2wActive
+    return false
+  }
+
+  function triggerTile(id) {
+    if (id === "osk") {
+      root.execCmd("/usr/bin/tb323fu-osk-toggle")
+    } else if (id === "rotate") {
+      root.rotateLocked = !root.rotateLocked
+      root.execCmd("/usr/bin/tb323fu-autorotate-toggle")
+    } else if (id === "refresh") {
+      root.execCmd("/usr/bin/tb323fu-refresh-cycle")
+    } else if (id === "torch") {
+      root.torchActive = !root.torchActive
+      root.execCmd("tb323fu-ctl torch " + (root.torchActive ? "on" : "off"))
+    } else if (id === "bypass") {
+      root.bypassActive = !root.bypassActive
+      root.execCmd("tb323fu-ctl bypass " + (root.bypassActive ? "on" : "off"))
+    } else if (id === "dt2w") {
+      root.dt2wActive = !root.dt2wActive
+      root.execCmd("tb323fu-ctl touch tap-to-wake " + (root.dt2wActive ? "on" : "off"))
+    }
+  }
+
+  function ledLabel(id) {
+    if (id === "off") return strings.t("led_off")
+    if (id === "charge") return strings.t("led_charge")
+    if (id === "solid") return strings.t("led_solid")
+    if (id === "breathe") return strings.t("led_breathe")
+    if (id === "rainbow") return strings.t("led_rainbow")
+    return id
+  }
+
+  function setLedMode(id) {
+    root.ledMode = id
+    if (id === "off") {
+      root.execCmd("tb323fu-ctl ledring charge-override off && tb323fu-ctl ledring off")
+    } else if (id === "charge") {
+      root.execCmd("tb323fu-ctl ledring charge-override on && tb323fu-ctl ledring charge")
+    } else {
+      root.execCmd("tb323fu-ctl ledring charge-override off && tb323fu-ctl ledring " + id)
+    }
+  }
+
+  function perfLabel(id) {
+    if (id === "power-saver") return strings.t("perf_saver")
+    if (id === "balanced") return strings.t("perf_balanced")
+    if (id === "performance") return strings.t("perf_max")
+    return id
+  }
+
+  function setPerf(id) {
+    root.perfProfile = id
+    root.execCmd("tb323fu-ctl gpu profile " + id)
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen) {
+      refreshHardware()
+    }
+  }
+
+  Process {
+    id: statusProc
+    command: ["sh", "-c", "tb323fu-ctl --json status 2>/dev/null; echo '___LOCK___'; [ -f \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/tb323fu-autorotate-locked\" ] && echo locked || echo auto"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyStatusOutput(text)
     }
   }
 
@@ -56,7 +194,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(320))
+    contentWidth: popup.fittedContentWidth(Style.space(340))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -80,25 +218,22 @@ BarWidget {
         rowSpacing: Style.space(6)
 
         Repeater {
-          model: [
-            { glyph: "󰌓", label: strings.t("osk"), cmd: "/usr/bin/tb323fu-osk-toggle" },
-            { glyph: "󰑵", label: strings.t("rotate"), cmd: "/usr/bin/tb323fu-autorotate-toggle" },
-            { glyph: "󰑐", label: strings.t("refresh"), cmd: "/usr/bin/tb323fu-refresh-cycle" },
-            { glyph: "󰉄", label: root.torchActive ? strings.t("torch_off") : strings.t("torch_on"), toggle: "torch" },
-            { glyph: "󰂄", label: root.bypassActive ? strings.t("bypass_off") : strings.t("bypass_on"), toggle: "bypass" },
-            { glyph: "󰝁", label: root.dt2wActive ? strings.t("dt2w_off") : strings.t("dt2w_on"), toggle: "dt2w" }
-          ]
+          model: root.tileIds
 
           delegate: BorderSurface {
             required property var modelData
+            readonly property string tileId: String(modelData)
+            readonly property bool isSelected: root.tileActive(tileId)
             width: Math.floor((column.width - Style.space(6)) / 2)
             height: Style.space(38)
             radius: Style.spacing.labelGap
-            color: tileArea.containsMouse
-              ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
-              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+            color: isSelected
+              ? Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : (tileArea.containsMouse
+                ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent))
             borderSpec: Border.controlSpec(
-              tileArea.containsMouse ? "hover" : "normal",
+              isSelected ? "selected" : (tileArea.containsMouse ? "hover" : "normal"),
               Commons.Color.popups.text,
               Commons.Color.accent
             )
@@ -109,7 +244,7 @@ BarWidget {
 
               Text {
                 textFormat: Text.PlainText
-                text: modelData.glyph
+                text: root.tileGlyph(tileId)
                 color: Commons.Color.popups.text
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.pixelSize: Style.font.body
@@ -117,10 +252,11 @@ BarWidget {
 
               Text {
                 textFormat: Text.PlainText
-                text: modelData.label
+                text: root.tileLabel(tileId)
                 color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
+                font.bold: isSelected
               }
             }
 
@@ -129,20 +265,61 @@ BarWidget {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (modelData.toggle === "torch") {
-                  root.torchActive = !root.torchActive
-                  root.execCmd("tb323fu-ctl torch " + (root.torchActive ? "on" : "off"))
-                } else if (modelData.toggle === "bypass") {
-                  root.bypassActive = !root.bypassActive
-                  root.execCmd("tb323fu-ctl bypass " + (root.bypassActive ? "on" : "off"))
-                } else if (modelData.toggle === "dt2w") {
-                  root.dt2wActive = !root.dt2wActive
-                  root.execCmd("tb323fu-ctl touch tap-to-wake " + (root.dt2wActive ? "on" : "off"))
-                } else if (modelData.cmd) {
-                  root.execCmd(modelData.cmd)
-                }
-              }
+              onClicked: root.triggerTile(tileId)
+            }
+          }
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: "󰌵 " + strings.t("ledring")
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.ledModeIds
+
+          delegate: BorderSurface {
+            required property var modelData
+            readonly property string modeId: String(modelData)
+            readonly property bool selected: root.ledMode === modeId
+            width: Math.floor((column.width - Style.space(16)) / 5)
+            height: Style.space(32)
+            radius: Style.spacing.labelGap
+            color: selected
+              ? Commons.Color.accent
+              : (ledArea.containsMouse
+                ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent))
+            borderSpec: Border.controlSpec(
+              selected ? "focus" : (ledArea.containsMouse ? "hover" : "normal"),
+              Commons.Color.popups.text,
+              Commons.Color.accent
+            )
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.ledLabel(modeId)
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.bold: selected
+            }
+
+            MouseArea {
+              id: ledArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.setLedMode(modeId)
             }
           }
         }
@@ -161,23 +338,22 @@ BarWidget {
         spacing: Style.space(6)
 
         Repeater {
-          model: [
-            { id: "power-saver", label: strings.t("perf_saver") },
-            { id: "balanced", label: strings.t("perf_balanced") },
-            { id: "performance", label: strings.t("perf_max") }
-          ]
+          model: root.perfIds
 
           delegate: BorderSurface {
             required property var modelData
-            readonly property bool selected: root.perfProfile === modelData.id
+            readonly property string perfId: String(modelData)
+            readonly property bool selected: root.perfProfile === perfId
             width: Math.floor((column.width - Style.space(12)) / 3)
             height: Style.space(34)
             radius: Style.spacing.labelGap
             color: selected
               ? Commons.Color.accent
-              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : (perfArea.containsMouse
+                ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent))
             borderSpec: Border.controlSpec(
-              selected ? "focus" : "normal",
+              selected ? "focus" : (perfArea.containsMouse ? "hover" : "normal"),
               Commons.Color.popups.text,
               Commons.Color.accent
             )
@@ -185,7 +361,7 @@ BarWidget {
             Text {
               anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: modelData.label
+              text: root.perfLabel(perfId)
               color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -193,64 +369,118 @@ BarWidget {
             }
 
             MouseArea {
+              id: perfArea
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                root.perfProfile = modelData.id
-                root.execCmd("tb323fu-ctl gpu profile " + modelData.id)
-              }
+              onClicked: root.setPerf(perfId)
             }
           }
         }
       }
 
-      BorderSurface {
+      Row {
         width: parent.width
-        height: Style.space(38)
-        radius: Style.spacing.labelGap
-        color: root.androidArmed
-          ? Commons.Color.urgent
-          : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
-        borderSpec: Border.controlSpec(
-          root.androidArmed ? "focus" : "normal",
-          Commons.Color.popups.text,
-          Commons.Color.accent
-        )
+        spacing: Style.space(6)
 
-        Row {
-          anchors.centerIn: parent
-          spacing: Style.space(6)
+        BorderSurface {
+          width: Math.floor((column.width - Style.space(6)) / 2)
+          height: Style.space(38)
+          radius: Style.spacing.labelGap
+          color: settingsArea.containsMouse
+            ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+            : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+          borderSpec: Border.controlSpec(
+            settingsArea.containsMouse ? "hover" : "normal",
+            Commons.Color.popups.text,
+            Commons.Color.accent
+          )
 
-          Text {
-            textFormat: Text.PlainText
-            text: "󰀲"
-            color: Commons.Color.popups.text
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
+          Row {
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "󰒓"
+              color: Commons.Color.popups.text
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            text: root.androidArmed ? strings.t("android_confirm") : strings.t("android")
-            color: Commons.Color.popups.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: root.androidArmed
+          MouseArea {
+            id: settingsArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              root.popupOpen = false
+              root.androidArmed = false
+              root.execCmd("tb323fu-settings")
+            }
           }
         }
 
-        MouseArea {
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: {
-            if (!root.androidArmed) {
-              root.androidArmed = true
-            } else {
-              root.androidArmed = false
-              root.popupOpen = false
-              root.execCmd("/usr/bin/tb323fu-switch-to-android")
+        BorderSurface {
+          width: Math.floor((column.width - Style.space(6)) / 2)
+          height: Style.space(38)
+          radius: Style.spacing.labelGap
+          color: root.androidArmed
+            ? Commons.Color.urgent
+            : (androidArea.containsMouse
+              ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent))
+          borderSpec: Border.controlSpec(
+            root.androidArmed ? "focus" : (androidArea.containsMouse ? "hover" : "normal"),
+            Commons.Color.popups.text,
+            Commons.Color.accent
+          )
+
+          Row {
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "󰀲"
+              color: Commons.Color.popups.text
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.androidArmed ? strings.t("android_confirm") : strings.t("android")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.bold: root.androidArmed
+              elide: Text.ElideRight
+            }
+          }
+
+          MouseArea {
+            id: androidArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              if (!root.androidArmed) {
+                root.androidArmed = true
+              } else {
+                root.androidArmed = false
+                root.popupOpen = false
+                root.execCmd("/usr/bin/tb323fu-switch-to-android")
+              }
             }
           }
         }

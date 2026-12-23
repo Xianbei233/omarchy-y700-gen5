@@ -5,12 +5,14 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 DEFAULT_CONFIG_PATH = Path("/etc/tb323fu/tablet-display.conf")
 DEFAULT_RATES = [90, 120, 144, 164]
+SAFE_MONITOR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def load_display_config(path):
@@ -58,12 +60,27 @@ def pick_next_rate(current_hz, rates):
     return rates[(closest_idx + 1) % len(rates)]
 
 
+def format_scale(scale):
+    try:
+        val = float(scale)
+        if val.is_integer():
+            return str(int(val))
+        return f"{val:g}"
+    except (TypeError, ValueError):
+        return "2"
+
+
 def build_monitor_cmd(name, width, height, target_hz, scale, transform):
+    if not SAFE_MONITOR_RE.match(str(name or "")):
+        raise ValueError(f"unsafe monitor name: {name!r}")
     if width and height:
         mode = f"{int(width)}x{int(height)}@{int(target_hz)}"
     else:
         mode = f"preferred@{int(target_hz)}"
-    return f"keyword monitor {name},{mode},auto,{scale},transform,{transform}"
+    return (
+        f'hl.monitor({{ output = "{name}", mode = "{mode}", position = "auto", '
+        f'scale = {format_scale(scale)}, transform = {int(transform)} }})'
+    )
 
 
 def get_monitor(name):
@@ -133,9 +150,11 @@ def main(argv=None):
         print(cmd)
         return 0
 
-    res = subprocess.run(["hyprctl", "--batch", cmd], check=False, timeout=3)
+    res = subprocess.run(["hyprctl", "eval", cmd], check=False, timeout=3, capture_output=True, text=True)
     if res.returncode == 0:
         notify(f"刷新率已切换至 {target} Hz")
+    else:
+        print(f"tb323fu-refresh-cycle: {(res.stderr or res.stdout or '').strip()}", file=sys.stderr)
     return res.returncode
 
 

@@ -349,6 +349,13 @@ if [ -n "$CONFIG_FROM" ] && [ -d "$CONFIG_FROM" ]; then
     [ -e "$CONFIG_FROM/$f" ] && cp -a "$CONFIG_FROM/$f" "$TARGET/etc/tb323fu/"
   done
 fi
+if [ ! -f "$TARGET/etc/tb323fu/helper.toml" ]; then
+  cat > "$TARGET/etc/tb323fu/helper.toml" <<'TOML'
+[ledring]
+mode = "off"
+charge_override = false
+TOML
+fi
 chown -R 0:0 "$TARGET/etc/tb323fu"
 
 # 6. Install optional hexagonrpcd (SSC sensors) from Debian rootfs or .deb files
@@ -455,10 +462,32 @@ run_in_root '
     fi
   done
 
-  # Link Omarchy Quickshell tablet controls widget into user plugins directory
+  # Copy Omarchy Quickshell tablet controls widget as a real directory (avoids symlink scan warnings)
   for pdir in /etc/skel/.config/omarchy/plugins "/home/$TB323FU_USER/.config/omarchy/plugins"; do
     mkdir -p "$pdir"
-    ln -sfn /usr/share/tb323fu-omarchy/plugins/tb323fu.tablet-controls "$pdir/tb323fu.tablet-controls"
+    rm -rf "$pdir/tb323fu.tablet-controls"
+    cp -a /usr/share/tb323fu-omarchy/plugins/tb323fu.tablet-controls "$pdir/tb323fu.tablet-controls"
+  done
+
+  # Ensure shell.json enables tb323fu.tablet-controls on the right bar section (before omarchy.power)
+  for sjson in /etc/skel/.config/omarchy/shell.json "/home/$TB323FU_USER/.config/omarchy/shell.json"; do
+    [ -f "$sjson" ] || continue
+    python3 - "$sjson" <<PY
+import json, sys
+p = sys.argv[1]
+data = json.load(open(p, encoding="utf-8"))
+bar = data.setdefault("bar", {}).setdefault("layout", {})
+right = bar.setdefault("right", [])
+if not any(isinstance(e, dict) and e.get("id") == "tb323fu.tablet-controls" for e in right):
+    idx = next((i for i, e in enumerate(right) if isinstance(e, dict) and e.get("id") == "omarchy.power"), len(right))
+    right.insert(idx, {"id": "tb323fu.tablet-controls"})
+plugins = data.setdefault("plugins", [])
+if not any(isinstance(e, dict) and e.get("id") == "tb323fu.tablet-controls" for e in plugins):
+    plugins.append({"id": "tb323fu.tablet-controls"})
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+PY
   done
 
   # Route Google Chrome desktop launcher through tb323fu-google-chrome wrapper
@@ -479,7 +508,7 @@ run_in_root '
 
   # Enable core desktop + TB323FU hardware services (including safety-critical speaker protection!)
   systemctl enable \
-    greetd.service seatd.service NetworkManager.service bluetooth.service \
+    greetd.service seatd.service NetworkManager.service systemd-networkd.service bluetooth.service \
     chronyd.service sshd.service \
     tb323fu-gen-ids.service tb323fu-btaddr.service tb323fu-dsp.service \
     tb323fu-audio.service tb323fu-usb-port.service tb323fu-emergency-key.service \
@@ -493,8 +522,7 @@ run_in_root '
     omarchy-shutdown-ramfs.service omarchy-provision-owner.service \
     NetworkManager-wait-online.service systemd-networkd-wait-online.service
   systemctl disable \
-    systemd-timesyncd.service systemd-networkd.service \
-    systemd-networkd.socket systemd-networkd-wait-online.service 2>/dev/null || true
+    systemd-timesyncd.service systemd-networkd-wait-online.service 2>/dev/null || true
 
   chmod 0755 /etc/pacman.d/gnupg
 '
