@@ -1,22 +1,28 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Watch external keyboard attach/detach on TB323FU and manage squeekboard.
+# Watch external keyboard attach/detach on TB323FU and manage kylin-virtual-keyboard (fcitx5).
 # Manual toggles via tb323fu-osk-toggle take priority until keyboard state changes.
 POLL_S=${TB323FU_OSK_POLL_S:-2}
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
+export DISPLAY="${DISPLAY:-:0}"
 MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
 SYS_INPUT_ROOT=${TB323FU_SYS_INPUT_ROOT:-/sys/class/input}
 last=
 
 have_osk() {
-  command -v squeekboard >/dev/null 2>&1
+  [ -x /usr/bin/kylin-virtual-keyboard-xwayland ] || command -v kylin-virtual-keyboard >/dev/null 2>&1
 }
 
-set_osk_enabled() {
-  if command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled "$1" >/dev/null 2>&1 || true
+start_osk() {
+  if pgrep -f '/usr/bin/kylin-virtual-keyboard' >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -x /usr/bin/kylin-virtual-keyboard-xwayland ]; then
+    setsid /usr/bin/kylin-virtual-keyboard-xwayland >/dev/null 2>&1 &
+  elif command -v kylin-virtual-keyboard >/dev/null 2>&1; then
+    setsid env QT_QPA_PLATFORM=xcb kylin-virtual-keyboard >/dev/null 2>&1 &
   fi
 }
 
@@ -37,6 +43,11 @@ keyboard_attached() {
   return 1
 }
 
+# Disable squeekboard's GNOME a11y trigger so fcitx5 keeps zwp_input_method_v2.
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled false >/dev/null 2>&1 || true
+fi
+
 while :; do
   if keyboard_attached; then
     cur=attached
@@ -49,13 +60,11 @@ while :; do
     rm -f "$MANUAL_FLAG"
     case "$cur" in
       attached)
-        busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b false >/dev/null 2>&1 || true
-        set_osk_enabled false
+        busctl --user call org.fcitx.Fcitx5 /virtualkeyboard org.fcitx.Fcitx.VirtualKeyboard1 HideVirtualKeyboard >/dev/null 2>&1 || true
         ;;
       detached)
-        set_osk_enabled true
-        if have_osk && ! pgrep -x squeekboard >/dev/null 2>&1; then
-          setsid squeekboard >/dev/null 2>&1 &
+        if have_osk; then
+          start_osk
         fi
         ;;
     esac

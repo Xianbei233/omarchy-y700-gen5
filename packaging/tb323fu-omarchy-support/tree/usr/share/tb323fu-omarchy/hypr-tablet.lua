@@ -63,6 +63,19 @@ hl.config({
   },
 })
 
+-- Keep kylin-virtual-keyboard floating, pinned, borderless, and non-focus-stealing.
+o.window("^kylin-virtual-keyboard$", {
+  float = true,
+  pin = true,
+  no_initial_focus = true,
+  no_focus = true,
+  border_size = 0,
+  no_shadow = true,
+})
+
+-- Power button toggles screen off / s2idle sleep instead of opening the system menu.
+o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button", { locked = true })
+
 -- Tablet hotkeys (for external keyboards or mapped buttons).
 o.bind("SUPER + SHIFT + K", "Toggle on-screen keyboard", "/usr/bin/tb323fu-osk-toggle")
 o.bind("SUPER + SHIFT + R", "Toggle auto-rotation lock", "/usr/bin/tb323fu-autorotate-toggle")
@@ -73,4 +86,5 @@ hl.on("hyprland.start", function()
   hl.exec_cmd("/usr/bin/tb323fu-hypr-autorotate")
   hl.exec_cmd("/usr/bin/tb323fu-osk-watcher")
   hl.exec_cmd("/usr/bin/tb323fu-touch-gestures")
+  hl.exec_cmd("/usr/bin/hypridle -c /etc/tb323fu/hypridle.conf")
 end)

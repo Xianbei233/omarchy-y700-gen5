@@ -469,13 +469,14 @@ run_in_root '
     cp -a /usr/share/tb323fu-omarchy/plugins/tb323fu.tablet-controls "$pdir/tb323fu.tablet-controls"
   done
 
-  # Ensure shell.json enables tb323fu.tablet-controls on the right bar section (before omarchy.power)
+  # Ensure shell.json enables tb323fu.tablet-controls and disables Omarchy idle lock trap
   for sjson in /etc/skel/.config/omarchy/shell.json "/home/$TB323FU_USER/.config/omarchy/shell.json"; do
     [ -f "$sjson" ] || continue
     python3 - "$sjson" <<PY
 import json, sys
 p = sys.argv[1]
 data = json.load(open(p, encoding="utf-8"))
+data["idle"] = {"screensaver": 0, "lock": 0}
 bar = data.setdefault("bar", {}).setdefault("layout", {})
 right = bar.setdefault("right", [])
 if not any(isinstance(e, dict) and e.get("id") == "tb323fu.tablet-controls" for e in right):
@@ -489,6 +490,31 @@ with open(p, "w", encoding="utf-8") as fh:
     fh.write("\n")
 PY
   done
+
+  # Seed fcitx5 profile with English + Chinese Pinyin so kylin-virtual-keyboard works out of the box
+  for fdir in /etc/skel/.config/fcitx5 "/home/$TB323FU_USER/.config/fcitx5"; do
+    mkdir -p "$fdir"
+    cat > "$fdir/profile" <<PROF
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=pinyin
+Layout=
+
+[GroupOrder]
+0=Default
+PROF
+  done
+
+  # Default kylin-virtual-keyboard scale for 8.8-inch display and hide redundant tray icon
+  su -s /bin/sh - "$TB323FU_USER" -c "dbus-run-session -- sh -c 'gsettings set org.ukui.virtualkeyboard virtual-keyboard-scale-factor 65; gsettings set org.ukui.virtualkeyboard tray-icon-show-policy NeverShow'" >/dev/null 2>&1 || true
 
   # Route Google Chrome desktop launcher through tb323fu-google-chrome wrapper
   if [ -f /usr/share/applications/google-chrome.desktop ] && [ -x /usr/bin/tb323fu-google-chrome ]; then
@@ -515,6 +541,8 @@ PY
     tb323fu-kernel-confirm.service tb323fu-zram.service tb323fu-helperd.service
   [ -f /usr/lib/systemd/system/hexagonrpcd.service ] && systemctl enable hexagonrpcd.service
   systemctl --global enable tb323fu-speaker-gain.service
+  # Avoid keyboardless ext-session-lock traps on sleep/resume (user can still lock manually)
+  systemctl --global mask omarchy-sleep-lock.service 2>/dev/null || true
 
   # Safety masks: rmtfs -s starts the modem and can reset the SoC; disable conflicting units
   systemctl mask \

@@ -1,26 +1,26 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Toggle visibility of squeekboard via sm.puri.OSK0 D-Bus on TB323FU.
+# Toggle visibility of kylin-virtual-keyboard via fcitx5 VirtualKeyboard1 D-Bus on TB323FU.
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
+export DISPLAY="${DISPLAY:-:0}"
 MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
 
 mkdir -p "$RUNTIME_DIR"
 touch "$MANUAL_FLAG"
 
-if command -v gsettings >/dev/null 2>&1; then
-  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true >/dev/null 2>&1 || true
-fi
-
-if ! pgrep -x squeekboard >/dev/null 2>&1; then
-  if ! command -v squeekboard >/dev/null 2>&1; then
+if ! pgrep -x kylin-virtual-k >/dev/null 2>&1 && ! pgrep -f '/usr/bin/kylin-virtual-keyboard' >/dev/null 2>&1; then
+  if [ -x /usr/bin/kylin-virtual-keyboard-xwayland ]; then
+    setsid /usr/bin/kylin-virtual-keyboard-xwayland >/dev/null 2>&1 &
+  elif command -v kylin-virtual-keyboard >/dev/null 2>&1; then
+    setsid env QT_QPA_PLATFORM=xcb kylin-virtual-keyboard >/dev/null 2>&1 &
+  else
     exit 1
   fi
-  setsid squeekboard >/dev/null 2>&1 &
   i=0
-  while [ "$i" -lt 20 ]; do
-    if busctl --user get-property sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 Visible >/dev/null 2>&1; then
+  while [ "$i" -lt 30 ]; do
+    if busctl --user list --no-legend 2>/dev/null | grep -q 'org.fcitx.Fcitx5.VirtualKeyboard'; then
       break
     fi
     sleep 0.1
@@ -28,12 +28,4 @@ if ! pgrep -x squeekboard >/dev/null 2>&1; then
   done
 fi
 
-vis=$(busctl --user get-property sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 Visible 2>/dev/null || echo "")
-case "$vis" in
-  *"true"*)
-    exec busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b false
-    ;;
-  *)
-    exec busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b true
-    ;;
-esac
+exec busctl --user call org.fcitx.Fcitx5 /virtualkeyboard org.fcitx.Fcitx.VirtualKeyboard1 ToggleVirtualKeyboard

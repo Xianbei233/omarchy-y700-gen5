@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Short power-button press handler for TB323FU:
+#   - DPMS off -> turn display back on
+#   - DPMS on  -> turn display off and enter s2idle suspend
+# Includes a 2-second resume debounce so the wake keypress never re-suspends.
+set -eu
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+LOCK_FILE="$RUNTIME_DIR/tb323fu-power-button.lock"
+RESUME_FILE="$RUNTIME_DIR/tb323fu-last-resume"
+DISPLAY_BIN="/usr/share/omarchy/bin/omarchy-brightness-display"
+DEBOUNCE_S="${TB323FU_POWER_DEBOUNCE_S:-2}"
+
+mkdir -p "$RUNTIME_DIR"
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+now=$(date +%s)
+if [ -r "$RESUME_FILE" ]; then
+  last=$(cat "$RESUME_FILE" 2>/dev/null || echo 0)
+  case "$last" in
+    ''|*[!0-9]*) last=0 ;;
+  esac
+  if [ $((now - last)) -lt "$DEBOUNCE_S" ]; then
+    exit 0
+  fi
+fi
+
+dpms="true"
+if command -v hyprctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  dpms=$(hyprctl -j monitors 2>/dev/null | jq -r 'if .[0].dpmsStatus == false then "false" else "true" end' 2>/dev/null || echo "true")
+fi
+
+if [ "$dpms" = "false" ]; then
+  if [ "${TB323FU_DRY_RUN:-0}" = "1" ]; then
+    echo "DRY_RUN: wake-display"
+    exit 0
+  fi
+  "$DISPLAY_BIN" on >/dev/null 2>&1 || true
+  date +%s > "$RESUME_FILE"
+  exit 0
+fi
+
+if [ "${TB323FU_DRY_RUN:-0}" = "1" ]; then
+  echo "DRY_RUN: screen-off-and-suspend"
+  exit 0
+fi
+
+"$DISPLAY_BIN" off >/dev/null 2>&1 || true
+sleep 0.15
+systemctl suspend
+date +%s > "$RESUME_FILE"
+"$DISPLAY_BIN" on >/dev/null 2>&1 || true

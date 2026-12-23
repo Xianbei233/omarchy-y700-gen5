@@ -49,8 +49,12 @@ class TestSourceJson(unittest.TestCase):
             "xdg-terminal-exec",
             "bluez-tools",
             "hyprland",
+            "hypridle",
             "quickshell",
-            "squeekboard",
+            "kylin-virtual-keyboard",
+            "xorg-xwayland",
+            "socat",
+            "bc",
             "iio-sensor-proxy",
             "swh-plugins",
             "pipewire",
@@ -114,9 +118,9 @@ class TestAutorotate(unittest.TestCase):
 
     def test_orientation_mapping(self):
         self.assertEqual(self.mod.orientation_to_transform("normal", self.cfg), 0)
-        self.assertEqual(self.mod.orientation_to_transform("right-up", self.cfg), 1)
+        self.assertEqual(self.mod.orientation_to_transform("left-up", self.cfg), 1)
         self.assertEqual(self.mod.orientation_to_transform("bottom-up", self.cfg), 2)
-        self.assertEqual(self.mod.orientation_to_transform("left-up", self.cfg), 3)
+        self.assertEqual(self.mod.orientation_to_transform("right-up", self.cfg), 3)
 
     def test_eval_updates_monitor_touch_and_tablet(self):
         expr = self.mod.build_hyprctl_eval("DSI-1", 3, scale=2, width=1904, height=3040, refresh=120)
@@ -223,6 +227,47 @@ class TestChromeAndSwitchWrappers(unittest.TestCase):
             )
             self.assertEqual(res3.returncode, 0)
             self.assertIn(digest, res3.stdout)
+
+
+class TestPowerAndIdle(unittest.TestCase):
+    def test_hypridle_config_has_dim_dpms_and_suspend(self):
+        cfg = (TREE / "etc" / "tb323fu" / "hypridle.conf").read_text(encoding="utf-8")
+        self.assertIn("timeout = 120", cfg)
+        self.assertIn("timeout = 180", cfg)
+        self.assertIn("timeout = 300", cfg)
+        self.assertIn("omarchy-brightness-display off", cfg)
+        self.assertIn("systemctl suspend", cfg)
+
+    def test_power_button_dry_run_and_debounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_hyprctl = Path(tmp) / "hyprctl"
+            fake_hyprctl.write_text('#!/bin/sh\necho \'[{"dpmsStatus": false}]\'\n', encoding="utf-8")
+            fake_hyprctl.chmod(0o755)
+            out = subprocess.check_output(
+                [str(BIN / "tb323fu-power-button")],
+                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
+                text=True,
+            )
+            self.assertIn("wake-display", out)
+
+            fake_hyprctl.write_text('#!/bin/sh\necho \'[{"dpmsStatus": true}]\'\n', encoding="utf-8")
+            out2 = subprocess.check_output(
+                [str(BIN / "tb323fu-power-button")],
+                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
+                text=True,
+            )
+            self.assertIn("screen-off-and-suspend", out2)
+
+            (Path(tmp) / "tb323fu-last-resume").write_text(
+                subprocess.check_output(["date", "+%s"], text=True),
+                encoding="utf-8",
+            )
+            out3 = subprocess.check_output(
+                [str(BIN / "tb323fu-power-button")],
+                env=dict(os.environ, XDG_RUNTIME_DIR=tmp, TB323FU_DRY_RUN="1", PATH=f"{tmp}:{os.environ['PATH']}"),
+                text=True,
+            )
+            self.assertEqual(out3.strip(), "")
 
 
 class TestCheckTabletPreflight(unittest.TestCase):
