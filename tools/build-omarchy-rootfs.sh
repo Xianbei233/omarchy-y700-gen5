@@ -445,7 +445,7 @@ run_in_root '
 
   # Run official Omarchy first-install user provisioning (zh-CN, cn mirrors, fcitx5, theme)
   if command -v omarchy-provision-user >/dev/null 2>&1; then
-    su - "$TB323FU_USER" -c "OMARCHY_SETUP_CONTEXT=iso-chroot OMARCHY_PATH=/usr/share/omarchy PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin omarchy-provision-user --first-install" || true
+    su -s /bin/bash - "$TB323FU_USER" -c "OMARCHY_SETUP_CONTEXT=iso-chroot OMARCHY_PATH=/usr/share/omarchy PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin omarchy-provision-user --first-install"
   fi
 
   # Wire TB323FU tablet Hyprland Lua config non-invasively
