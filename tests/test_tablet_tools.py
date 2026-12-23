@@ -201,6 +201,19 @@ class TestAutorotate(unittest.TestCase):
                     os.environ["XDG_RUNTIME_DIR"] = old
             self.assertEqual(env["XDG_RUNTIME_DIR"], tmp)
 
+    def test_claim_gate_and_stall_detection(self):
+        self.assertFalse(self.mod.should_claim_on_owner(False))
+        self.assertTrue(self.mod.should_claim_on_owner(True))
+        self.assertTrue(self.mod.is_sensor_reading_stalled(True, "undefined", "undefined"))
+        self.assertFalse(self.mod.is_sensor_reading_stalled(True, "undefined", "face-up"))
+        self.assertFalse(self.mod.is_sensor_reading_stalled(True, "left-up", "tilted-up"))
+        self.assertFalse(self.mod.is_sensor_reading_stalled(False, "undefined", "undefined"))
+
+        src = (BIN / "tb323fu-hypr-autorotate").read_text(encoding="utf-8")
+        self.assertIn("ReleaseAccelerometer", src)
+        self.assertIn("AccelerometerTilt", src)
+        self.assertIn("NO_AUTO_START", src)
+
 
 class TestRefreshCycle(unittest.TestCase):
     def setUp(self):

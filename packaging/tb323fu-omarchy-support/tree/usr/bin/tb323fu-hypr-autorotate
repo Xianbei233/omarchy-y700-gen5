@@ -51,6 +51,8 @@ ORIENT_KEYS = {
     "left-up": "ORIENT_LEFT_UP",
 }
 
+RECLAIM_BACKOFF_MS = (1500, 3000, 5000, 8000)
+
 IGNORED_KEYBOARD_KEYWORDS = (
     "gpio-keys",
     "pmic_resin",
@@ -103,6 +105,25 @@ def should_ignore_orientation(orientation):
         return True
     norm = str(orientation).strip().lower()
     return norm in ("undefined", "unknown", "none", "")
+
+
+def should_claim_on_owner(has_accel):
+    """Only claim once SensorProxy reports HasAccelerometer=True."""
+    return bool(has_accel)
+
+
+def is_sensor_reading_stalled(has_accel, orientation, tilt):
+    """True when HasAccelerometer=True yet both orientation and tilt stay undefined.
+
+    Per iio-sensor-proxy 3.9 orientation.c, tilt_calc() always sets a non-undefined
+    tilt on the very first reading even when the tablet is lying flat. Both staying
+    undefined indicates ClaimAccelerometer arrived before find_sensors() completed.
+    """
+    return (
+        bool(has_accel)
+        and should_ignore_orientation(orientation)
+        and should_ignore_orientation(tilt)
+    )
 
 
 def orientation_to_transform(orientation, cfg):
@@ -274,7 +295,15 @@ def run_daemon(cfg):
     from gi.repository import GLib, Gio
 
     debounce_ms = max(0, int(cfg.get("DEBOUNCE_MS", "350") or "350"))
-    state = {"last_transform": None, "pending_source": None, "pending_orient": None}
+    state = {
+        "last_transform": None,
+        "pending_source": None,
+        "pending_orient": None,
+        "owner_delay_source": None,
+        "verify_source": None,
+        "reclaim_attempts": 0,
+        "claimed_owner": None,
+    }
 
     pf = pid_file_path()
     try:
@@ -294,13 +323,120 @@ def run_daemon(cfg):
         None,
     )
 
-    def claim_accelerometer():
+    def cancel_claim_timers():
+        for key in ("owner_delay_source", "verify_source"):
+            src = state.get(key)
+            if src is not None:
+                GLib.source_remove(src)
+                state[key] = None
+
+    def fetch_live_sensor_state():
+        if proxy.get_name_owner():
+            try:
+                res = bus.call_sync(
+                    SENSOR_BUS,
+                    SENSOR_PATH,
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    GLib.Variant("(s)", (SENSOR_IFACE,)),
+                    GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NO_AUTO_START,
+                    1500,
+                    None,
+                )
+                props = res.unpack()[0]
+                return (
+                    bool(props.get("HasAccelerometer", False)),
+                    props.get("AccelerometerOrientation"),
+                    props.get("AccelerometerTilt"),
+                )
+            except Exception:
+                pass
+        has_prop = proxy.get_cached_property("HasAccelerometer")
+        orient_prop = proxy.get_cached_property("AccelerometerOrientation")
+        tilt_prop = proxy.get_cached_property("AccelerometerTilt")
+        return (
+            bool(has_prop.get_boolean()) if has_prop is not None else False,
+            orient_prop.get_string() if orient_prop is not None else None,
+            tilt_prop.get_string() if tilt_prop is not None else None,
+        )
+
+    def release_accelerometer():
+        if not proxy.get_name_owner():
+            return
         try:
-            proxy.call_sync("ClaimAccelerometer", None, Gio.DBusCallFlags.NONE, 2000, None)
-            return True
-        except GLib.Error as exc:
-            print(f"tb323fu-hypr-autorotate: ClaimAccelerometer unavailable: {exc}", file=sys.stderr, flush=True)
+            proxy.call_sync(
+                "ReleaseAccelerometer",
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                1500,
+                None,
+            )
+        except GLib.Error:
+            pass
+
+    def verify_sensor_streaming():
+        state["verify_source"] = None
+        if not proxy.get_name_owner():
             return False
+        has_accel, orient, tilt = fetch_live_sensor_state()
+        if not is_sensor_reading_stalled(has_accel, orient, tilt):
+            state["reclaim_attempts"] = 0
+            if not should_ignore_orientation(orient):
+                apply_now(orient)
+            return False
+        attempt = state["reclaim_attempts"]
+        if attempt < len(RECLAIM_BACKOFF_MS):
+            delay = RECLAIM_BACKOFF_MS[attempt]
+            state["reclaim_attempts"] = attempt + 1
+            print(
+                f"tb323fu-hypr-autorotate: accelerometer stalled "
+                f"(attempt {attempt + 1}/{len(RECLAIM_BACKOFF_MS)}), reclaiming in {delay}ms",
+                file=sys.stderr,
+                flush=True,
+            )
+
+            def _do_reclaim():
+                state["verify_source"] = None
+                claim_accelerometer(force_reclaim=True)
+                return False
+
+            state["verify_source"] = GLib.timeout_add(delay, _do_reclaim)
+        return False
+
+    def schedule_verify(delay_ms=1500):
+        if state["verify_source"] is not None:
+            GLib.source_remove(state["verify_source"])
+            state["verify_source"] = None
+        state["verify_source"] = GLib.timeout_add(delay_ms, verify_sensor_streaming)
+
+    def claim_accelerometer(force_reclaim=False):
+        owner = proxy.get_name_owner()
+        if not owner:
+            return False
+        has_accel, _orient, _tilt = fetch_live_sensor_state()
+        if not should_claim_on_owner(has_accel):
+            return False
+        if force_reclaim:
+            release_accelerometer()
+        try:
+            proxy.call_sync(
+                "ClaimAccelerometer",
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                3000,
+                None,
+            )
+        except GLib.Error as exc:
+            print(
+                f"tb323fu-hypr-autorotate: ClaimAccelerometer unavailable: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        state["claimed_owner"] = owner
+        schedule_verify(1500)
+        return True
 
     def apply_now(orient, force=False):
         state["pending_source"] = None
@@ -328,42 +464,80 @@ def run_daemon(cfg):
 
     def read_current_and_apply(force=False):
         try:
-            prop = proxy.get_cached_property("AccelerometerOrientation")
-            if prop:
-                apply_now(prop.get_string(), force=force)
+            has_accel, orient, tilt = fetch_live_sensor_state()
+            if force and is_sensor_reading_stalled(has_accel, orient, tilt):
+                claim_accelerometer(force_reclaim=True)
+                _ha, orient, _tilt = fetch_live_sensor_state()
+            if orient:
+                apply_now(orient, force=force)
         except Exception:
             pass
         return False
 
+    def on_owner_delay():
+        state["owner_delay_source"] = None
+        owner = proxy.get_name_owner()
+        if owner and state["claimed_owner"] != owner:
+            claim_accelerometer(force_reclaim=False)
+        return False
+
     def on_name_owner(_proxy, _pspec):
+        cancel_claim_timers()
+        state["last_transform"] = None
+        state["claimed_owner"] = None
+        state["reclaim_attempts"] = 0
         if proxy.get_name_owner():
-            claim_accelerometer()
-            GLib.timeout_add(300, read_current_and_apply)
+            state["owner_delay_source"] = GLib.timeout_add(300, on_owner_delay)
 
     def on_g_properties_changed(_proxy, changed_variant, _invalidated):
         changed = changed_variant.unpack()
         if changed.get("HasAccelerometer") is True:
-            claim_accelerometer()
+            if state["owner_delay_source"] is not None:
+                GLib.source_remove(state["owner_delay_source"])
+                state["owner_delay_source"] = None
+            owner = proxy.get_name_owner()
+            claim_accelerometer(
+                force_reclaim=(owner is not None and state["claimed_owner"] == owner)
+            )
             GLib.timeout_add(300, read_current_and_apply)
+        if "AccelerometerTilt" in changed and not should_ignore_orientation(
+            changed["AccelerometerTilt"]
+        ):
+            if state["verify_source"] is not None:
+                GLib.source_remove(state["verify_source"])
+                state["verify_source"] = None
+            state["reclaim_attempts"] = 0
         if "AccelerometerOrientation" in changed:
             schedule_orientation(changed["AccelerometerOrientation"])
 
     proxy.connect("notify::g-name-owner", on_name_owner)
     proxy.connect("g-properties-changed", on_g_properties_changed)
 
-    claim_accelerometer()
+    if proxy.get_name_owner():
+        claim_accelerometer(force_reclaim=False)
 
-    GLib.unix_signal_add(
-        GLib.PRIORITY_DEFAULT,
-        signal.SIGUSR1,
-        lambda: (read_current_and_apply(force=True) or True),
-    )
-    GLib.timeout_add(1500, read_current_and_apply)
+    sig_handler = lambda: (read_current_and_apply(force=True) or True)
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, sig_handler)
+    except (ImportError, ValueError):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, sig_handler)
+
+    def startup_check():
+        owner = proxy.get_name_owner()
+        if owner and state["claimed_owner"] != owner:
+            claim_accelerometer(force_reclaim=False)
+        return read_current_and_apply()
+
+    GLib.timeout_add(1500, startup_check)
 
     loop = GLib.MainLoop()
     try:
         loop.run()
     finally:
+        cancel_claim_timers()
         try:
             pf.unlink(missing_ok=True)
         except OSError:
