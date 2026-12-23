@@ -7,7 +7,7 @@
    - 本仓库不分发任何专有固件、内核镜像或设备授权文件。
 
 2. **[Raiden-MeixElysia/omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)**（GPL-2.0-only）
-   - 参考了 Omarchy `aarch64` 官方源（`pkgs.omarchy.cn` 与 `arm-stable-mirror.omarchy.cn`）装配流程、`zh-CN`/`cn` 预置、`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` 无侵入挂载、自动旋转/屏幕键盘辅助脚本思路及 Chrome 单命令包装器结构。
+   - 参考了 Omarchy `aarch64` 官方源（`pkgs.omarchy.org` 与 `arm-stable-mirror.omarchy.org`，支持 `.cn` 兜底与可选 `--region cn`）装配流程、`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` 无侵入挂载、自动旋转/屏幕键盘辅助脚本思路及 Chrome 单命令包装器结构。
    - **未复用**其 OPPO Pad 4 Pro（`erhai` / SM8750）专用硬件脚本、`fastbootd` 分区方案、`erhai-switch`、AVB 三件套重签或 6 扬声器音频配置。
 
 3. **[bobsixsixsix-boop/Y700-Next](https://github.com/bobsixsixsix-boop/Y700-Next)**（按仓库各文件声明）

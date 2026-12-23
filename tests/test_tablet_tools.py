@@ -73,6 +73,39 @@ class TestSourceJson(unittest.TestCase):
         for pkg in ("linux-aarch64", "mkinitcpio", "tb323fu-platform", "tb323fu-helper", "tb323fu-omarchy-support"):
             self.assertIn(pkg, ignore)
 
+    def test_global_mirrors_come_first(self):
+        self.assertIn("omarchy.org", self.data["omarchy_servers"][0])
+        self.assertIn("omarchy.cn", self.data["omarchy_servers"][1])
+        self.assertIn("omarchy.org", self.data["pacman_mirrors"][0])
+        self.assertIn("omarchy.cn", self.data["pacman_mirrors"][1])
+
+    def test_ignorepkg_hook_and_default_global_region(self):
+        hook = (
+            TREE
+            / "etc"
+            / "skel"
+            / ".config"
+            / "omarchy"
+            / "hooks"
+            / "pre-refresh-pacman.d"
+            / "10-tb323fu-ignorepkg.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "pacman.conf"
+            conf.write_text("[options]\nColor\n\n[core]\n", encoding="utf-8")
+            env = dict(os.environ, TB323FU_PACMAN_CONF=str(conf), TB323FU_NO_SUDO="1")
+            subprocess.check_call([str(hook)], env=env)
+            first = conf.read_text(encoding="utf-8")
+            self.assertIn("IgnorePkg = linux-aarch64 mkinitcpio tb323fu-platform tb323fu-helper tb323fu-settings tb323fu-omarchy-support", first)
+            subprocess.check_call([str(hook)], env=env)
+            self.assertEqual(conf.read_text(encoding="utf-8"), first)
+
+        dry = subprocess.check_output(
+            [str(REPO_ROOT / "tools" / "build-omarchy-rootfs.sh"), "--target", "/tmp/test", "--dry-run"],
+            text=True,
+        )
+        self.assertIn("region=global", dry)
+
 
 class TestPluginMetadata(unittest.TestCase):
     def setUp(self):

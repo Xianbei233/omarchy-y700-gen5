@@ -9,7 +9,7 @@
 | 层面 | 采用方案 | 说明 |
 | :--- | :--- | :--- |
 | 内核 / 硬件驱动 / 双系统引导 | **[tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)**（`kernel-t72` + `helper-v0.4.14`） | 免解 BL（`efisp` GBL）+ `boot_a`/`boot_b` + `PARTLABEL` 多系统引导；不复用 `erhai` 的 `fastbootd`、AVB 三件套或 `erhai-switch` |
-| 桌面环境 / 包装配 | **[omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)** 思路 + 官方 `omarchy-4.6.2-1` | `pkgs.omarchy.cn/stable/aarch64`、`arm-stable-mirror.omarchy.cn`、`zh-CN`/`cn` 预置、`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` |
+| 桌面环境 / 包装配 | **[omarchy-oppo-pad-4-pro](https://github.com/Raiden-MeixElysia/omarchy-oppo-pad-4-pro)** 思路 + 官方 `omarchy-4.6.2-1` | 默认 `global` 区域（可选 `--region cn`），`pkgs.omarchy.org/stable/aarch64` 与 `arm-stable-mirror.omarchy.org` 优先（`.cn` 兜底），`omarchy-provision-user --first-install`、`greetd` 自动登录、`hypr-tablet.lua` |
 | 平板交互与细节 | **[Y700-Next](https://github.com/bobsixsixsix-boop/Y700-Next)** 实机经验 | 亮屏方向 `undefined` 过滤防抖、Chrome 触控与 Wayland IME 单命令包装、平板快捷控制中心（OSK、旋转锁、刷新率、性能、旁路充电、双击亮屏、手电筒、切回 Android） |
 | 触控虚拟键盘与中文输入 | 自研 `tb323fu-fcitx5-osk` + **[fcitx5](https://github.com/fcitx/fcitx5)** / **[fcitx5-rime](https://github.com/fcitx/fcitx5-rime)** | 原生 Wayland Overlay 键盘（GTK4 + `gtk4-layer-shell`），支持底部全宽 / 可拖动缩放悬浮小键盘、`wtype` 组合键与万象拼音（`rime-wanxiang`） |
 

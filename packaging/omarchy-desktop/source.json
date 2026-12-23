@@ -19,12 +19,12 @@
     ]
   },
   "omarchy_servers": [
-    "https://pkgs.omarchy.cn/stable/$arch",
-    "https://pkgs.omarchy.org/stable/$arch"
+    "https://pkgs.omarchy.org/stable/$arch",
+    "https://pkgs.omarchy.cn/stable/$arch"
   ],
   "pacman_mirrors": [
-    "https://arm-stable-mirror.omarchy.cn/$arch/$repo",
-    "https://arm-stable-mirror.omarchy.org/$arch/$repo"
+    "https://arm-stable-mirror.omarchy.org/$arch/$repo",
+    "https://arm-stable-mirror.omarchy.cn/$arch/$repo"
   ],
   "excluded_packages": [
     "linux-aarch64",

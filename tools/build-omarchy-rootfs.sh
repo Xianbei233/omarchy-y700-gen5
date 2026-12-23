@@ -28,6 +28,7 @@ HOSTNAME_NEW="tb323fu-omarchy"
 USERNAME="omarchy"
 PASSWORD=""
 PROFILE="core"
+REGION="global"
 TIMEZONE="Asia/Shanghai"
 OMARCHY_GPG="/usr/share/pacman/keyrings/omarchy.gpg"
 TARBALL_CACHE="$REPO_ROOT/cache/archlinuxarm"
@@ -56,6 +57,7 @@ while [ $# -gt 0 ]; do
     --user) USERNAME="$2"; shift 2 ;;
     --password) PASSWORD="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
+    --region) REGION="$2"; shift 2 ;;
     --timezone) TIMEZONE="$2"; shift 2 ;;
     --omarchy-gpg) OMARCHY_GPG="$2"; shift 2 ;;
     --tarball-cache) TARBALL_CACHE="$2"; shift 2 ;;
@@ -76,6 +78,7 @@ done
 
 [ -n "$TARGET" ] || { echo "必须指定 --target DIR（已挂载空目录，或配合 --image 的挂载点）" >&2; exit 2; }
 case "$PROFILE" in core|full) ;; *) echo "--profile 仅支持 core 或 full" >&2; exit 2 ;; esac
+case "$REGION" in global|cn) ;; *) echo "--region 仅支持 global 或 cn" >&2; exit 2 ;; esac
 [ -r "$SOURCE_JSON" ] || { echo "缺少 $SOURCE_JSON" >&2; exit 1; }
 
 # Parse source.json
@@ -101,7 +104,7 @@ if [ -z "$SUPPORT_PKG" ]; then
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
-  echo "[dry-run] target=$TARGET partlabel=$ROOT_PARTLABEL profile=$PROFILE user=$USERNAME"
+  echo "[dry-run] target=$TARGET partlabel=$ROOT_PARTLABEL profile=$PROFILE region=$REGION user=$USERNAME"
   echo "[dry-run] omarchy_servers=${OMARCHY_SERVERS[*]}"
   echo "[dry-run] pacman_mirrors=${PACMAN_MIRRORS[*]}"
   echo "[dry-run] ignore_pkgs=$IGNORE_PKGS"
@@ -421,7 +424,7 @@ echo "$HOSTNAME_NEW" > "$TARGET/etc/hostname"
 printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s\n' "$HOSTNAME_NEW" > "$TARGET/etc/hosts"
 mkdir -p "$TARGET/etc/omarchy"
 printf 'zh-CN\n' > "$TARGET/etc/omarchy/language"
-printf 'cn\n' > "$TARGET/etc/omarchy/region"
+printf '%s\n' "$REGION" > "$TARGET/etc/omarchy/region"
 ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$TARGET/etc/localtime"
 
 run_in_root '
@@ -453,6 +456,14 @@ run_in_root '
   # Run official Omarchy first-install user provisioning (zh-CN, cn mirrors, fcitx5, theme)
   if command -v omarchy-provision-user >/dev/null 2>&1; then
     su -s /bin/bash - "$TB323FU_USER" -c "OMARCHY_SETUP_CONTEXT=iso-chroot OMARCHY_PATH=/usr/share/omarchy PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin omarchy-provision-user --first-install"
+  fi
+
+  # Keep TB323FU IgnorePkg protection across future `omarchy refresh pacman` runs
+  if [ -f /etc/skel/.config/omarchy/hooks/pre-refresh-pacman.d/10-tb323fu-ignorepkg.sh ]; then
+    mkdir -p "/home/$TB323FU_USER/.config/omarchy/hooks/pre-refresh-pacman.d"
+    cp -f /etc/skel/.config/omarchy/hooks/pre-refresh-pacman.d/10-tb323fu-ignorepkg.sh \
+      "/home/$TB323FU_USER/.config/omarchy/hooks/pre-refresh-pacman.d/10-tb323fu-ignorepkg.sh"
+    chmod 0755 "/home/$TB323FU_USER/.config/omarchy/hooks/pre-refresh-pacman.d/10-tb323fu-ignorepkg.sh"
   fi
 
   # Wire TB323FU tablet Hyprland Lua config non-invasively
