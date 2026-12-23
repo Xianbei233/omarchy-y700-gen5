@@ -64,6 +64,7 @@ class TestSourceJson(unittest.TestCase):
             "wireplumber",
             "alsa-ucm-conf",
             "fcitx5",
+            "fcitx5-rime",
         ):
             self.assertIn(required, core)
 
@@ -309,6 +310,34 @@ class TestFcitx5Osk(unittest.TestCase):
         self.assertFalse(self.mod.is_compact_viewport(1520, 952))
         self.assertFalse(self.mod.is_compact_viewport(952, 1520))
         self.assertFalse(self.mod.is_compact_viewport(0, 0))
+
+    def test_floating_geometry_and_size_class(self):
+        w, x, y = self.mod.clamp_float_geometry(950, 595, None, None, None, est_h=230)
+        self.assertEqual(w, 494)
+        self.assertEqual(x, (950 - 494) // 2)
+        self.assertEqual(y, 595 - 230 - 16)
+
+        w2, x2, y2 = self.mod.clamp_float_geometry(950, 595, 100, -50, -50, est_h=230)
+        self.assertEqual(w2, 340)
+        self.assertEqual(x2, 8)
+        self.assertEqual(y2, 28)
+
+        w3, x3, y3 = self.mod.clamp_float_geometry(950, 595, 1200, 9999, 9999, est_h=230)
+        self.assertEqual(w3, 860)
+        self.assertEqual(x3, 950 - 860 - 8)
+        self.assertEqual(y3, 595 - 230 - 8)
+
+        self.assertEqual(self.mod.floating_size_class(440), "osk-mini")
+        self.assertEqual(self.mod.floating_size_class(520), "osk-compact")
+        self.assertEqual(self.mod.floating_size_class(720), "")
+
+    def test_osk_state_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tb323fu" / "osk.json"
+            self.assertEqual(self.mod.load_osk_state(path)["mode"], "docked")
+            saved = {"mode": "floating", "float_w": 460, "float_x": 32, "float_y": 300}
+            self.mod.save_osk_state(path, saved)
+            self.assertEqual(self.mod.load_osk_state(path), saved)
 
 
 class TestPowerAndIdle(unittest.TestCase):

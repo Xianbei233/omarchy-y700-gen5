@@ -9,22 +9,29 @@ without triggering dismissArea clicks or stealing keyboard focus.
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 MAX_CANDIDATES = 40
+MIN_FLOAT_WIDTH = 340
+MAX_FLOAT_WIDTH = 860
+FLOAT_STEP = 50
 
 LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
 
 BUS_NAME = "org.fcitx.Fcitx5.VirtualKeyboard"
 OBJ_PATH = "/org/fcitx/virtualkeyboard/impanel"
 IFACE_NAME = "org.fcitx.Fcitx5.VirtualKeyboard1"
+OSK_CTRL_PATH = "/org/tb323fu/osk"
+OSK_CTRL_IFACE = "org.tb323fu.Osk1"
 
 FCITX_BUS = "org.fcitx.Fcitx5"
 FCITX_VK_PATH = "/virtualkeyboard"
@@ -68,6 +75,27 @@ DBUS_XML = f"""
       <arg type="s" name="im" direction="in"/>
     </method>
     <method name="NotifyIMListChanged"/>
+  </interface>
+</node>
+"""
+
+OSK_CTRL_XML = f"""
+<node>
+  <interface name="{OSK_CTRL_IFACE}">
+    <method name="SetMode">
+      <arg type="s" name="mode" direction="in"/>
+    </method>
+    <method name="SetFloatGeometry">
+      <arg type="i" name="width" direction="in"/>
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+    </method>
+    <method name="GetState">
+      <arg type="s" name="mode" direction="out"/>
+      <arg type="i" name="width" direction="out"/>
+      <arg type="i" name="x" direction="out"/>
+      <arg type="i" name="y" direction="out"/>
+    </method>
   </interface>
 </node>
 """
@@ -198,6 +226,92 @@ XKB_PUNCT_NAMES: Dict[str, str] = {
 def is_compact_viewport(width: int, height: int) -> bool:
     """Use shorter keys when logical viewport height is tight (e.g. high UI scale)."""
     return 0 < height <= 660
+
+
+def default_config_path() -> Path:
+    env_cfg = os.environ.get("TB323FU_OSK_CONFIG")
+    if env_cfg:
+        return Path(env_cfg)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "tb323fu" / "osk.json"
+
+
+def load_osk_state(path: Path) -> Dict[str, Any]:
+    """Load persisted OSK dock/float mode and geometry with safe defaults."""
+    state: Dict[str, Any] = {
+        "mode": "docked",
+        "float_w": 0,
+        "float_x": None,
+        "float_y": None,
+    }
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if raw.get("mode") in ("docked", "floating"):
+                state["mode"] = raw["mode"]
+            if isinstance(raw.get("float_w"), int) and raw["float_w"] > 0:
+                state["float_w"] = raw["float_w"]
+            if isinstance(raw.get("float_x"), int):
+                state["float_x"] = raw["float_x"]
+            if isinstance(raw.get("float_y"), int):
+                state["float_y"] = raw["float_y"]
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return state
+
+
+def save_osk_state(path: Path, state: Dict[str, Any]) -> None:
+    """Persist OSK mode and geometry atomically."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        print(f"tb323fu-fcitx5-osk: failed saving state: {exc}", file=sys.stderr)
+
+
+def clamp_float_geometry(
+    mon_w: int,
+    mon_h: int,
+    float_w: Optional[int],
+    float_x: Optional[int],
+    float_y: Optional[int],
+    est_h: int = 230,
+) -> Tuple[int, int, int]:
+    """Clamp floating keyboard width and top-left margin inside monitor bounds."""
+    if float_w is None or float_w <= 0:
+        raw_w = int(mon_w * 0.52) if mon_w > 0 else 500
+        raw_w = max(380, min(620, raw_w))
+    else:
+        raw_w = float_w
+
+    max_w = max(MIN_FLOAT_WIDTH, min(mon_w - 16, MAX_FLOAT_WIDTH)) if mon_w > 0 else MAX_FLOAT_WIDTH
+    w = max(MIN_FLOAT_WIDTH, min(raw_w, max_w))
+
+    if float_x is None:
+        x = max(8, (mon_w - w) // 2) if mon_w > 0 else 8
+    else:
+        max_x = max(8, mon_w - w - 8) if mon_w > 0 else max(8, float_x)
+        x = max(8, min(float_x, max_x))
+
+    if float_y is None:
+        y = max(32, mon_h - est_h - 16) if mon_h > 0 else 32
+    else:
+        max_y = max(28, mon_h - est_h - 8) if mon_h > 0 else max(28, float_y)
+        y = max(28, min(float_y, max_y))
+
+    return (w, x, y)
+
+
+def floating_size_class(float_w: int) -> str:
+    """Return CSS density class for a floating keyboard width."""
+    if float_w <= 460:
+        return "osk-mini"
+    if float_w <= 640:
+        return "osk-compact"
+    return ""
 
 
 def slice_candidates(
@@ -434,6 +548,63 @@ window#tb323fu-osk.osk-compact #osk-candidates button.osk-cand {
   min-height: 26px;
   font-size: 13px;
 }
+
+window#tb323fu-osk.osk-floating {
+  background-color: transparent;
+  border: none;
+}
+
+window#tb323fu-osk.osk-floating #osk-root {
+  background-color: rgba(18, 22, 22, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 14px;
+  padding: 5px 6px 6px 6px;
+}
+
+#osk-drag-handle {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: rgba(241, 245, 249, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 6px;
+  min-width: 28px;
+  min-height: 26px;
+  padding: 0 5px;
+  font-size: 13px;
+}
+
+window#tb323fu-osk.osk-floating button.osk-tool {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 5px;
+  font-size: 12px;
+}
+
+window#tb323fu-osk.osk-mini #osk-root {
+  padding: 4px 5px 5px 5px;
+}
+
+window#tb323fu-osk.osk-mini #osk-topbar {
+  min-height: 28px;
+}
+
+window#tb323fu-osk.osk-mini button.osk-tool {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+window#tb323fu-osk.osk-mini button.osk-key {
+  min-height: 30px;
+  font-size: 13px;
+  border-radius: 6px;
+}
+
+window#tb323fu-osk.osk-mini #osk-candidates button.osk-cand {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
 """
 
 
@@ -456,6 +627,16 @@ def run_app() -> int:
             self.owner_id: int = 0
             self.reg_id: int = 0
             self.node_info = Gio.DBusNodeInfo.new_for_xml(DBUS_XML)
+            self.ctrl_node_info = Gio.DBusNodeInfo.new_for_xml(OSK_CTRL_XML)
+            self.ctrl_reg_id: int = 0
+
+            self._config_path = default_config_path()
+            saved = load_osk_state(self._config_path)
+            self._mode: str = saved["mode"]
+            self._float_w: int = saved["float_w"]
+            self._float_x: Optional[int] = saved["float_x"]
+            self._float_y: Optional[int] = saved["float_y"]
+            self._dragging = False
 
             self._visible = False
             self._present_pending = False
@@ -471,10 +652,14 @@ def run_app() -> int:
             self._repeat_tick_id = 0
 
             self.stack: Optional[Gtk.Stack] = None
+            self.drag_handle: Optional[Gtk.Label] = None
             self.preedit_label: Optional[Gtk.Label] = None
             self.cand_box: Optional[Gtk.Box] = None
             self.prev_btn: Optional[Gtk.Button] = None
             self.next_btn: Optional[Gtk.Button] = None
+            self.shrink_btn: Optional[Gtk.Button] = None
+            self.grow_btn: Optional[Gtk.Button] = None
+            self.mode_btn: Optional[Gtk.Button] = None
             self.im_btn: Optional[Gtk.Button] = None
             self.im_bottom_btn: Optional[Gtk.Button] = None
             self.fn_btn: Optional[Gtk.Button] = None
@@ -568,17 +753,143 @@ def run_app() -> int:
             geom = mon.get_geometry()
             return (int(geom.width), int(geom.height))
 
+        def _persist_state(self) -> None:
+            save_osk_state(
+                self._config_path,
+                {
+                    "mode": self._mode,
+                    "float_w": int(self._float_w or 0),
+                    "float_x": self._float_x,
+                    "float_y": self._float_y,
+                },
+            )
+
         def _sync_monitor_geometry(self) -> None:
+            self._apply_layout(remap_if_visible=False)
+
+        def _apply_layout(self, remap_if_visible: bool = False) -> None:
             if self.win is None:
                 return
             mon_w, mon_h = self._get_monitor_geometry()
-            if mon_w > 0:
-                self.win.set_size_request(mon_w, -1)
-                self.win.set_default_size(mon_w, -1)
-            if is_compact_viewport(mon_w, mon_h):
-                self.win.add_css_class("osk-compact")
+            floating = self._mode == "floating"
+            if Gtk4LayerShell.is_supported():
+                if floating:
+                    est_h = 200 if (self._float_w and self._float_w <= 460) else 230
+                    w, x, y = clamp_float_geometry(
+                        mon_w, mon_h, self._float_w, self._float_x, self._float_y, est_h=est_h
+                    )
+                    self._float_w = w
+                    self._float_x = x
+                    self._float_y = y
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, False)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, False)
+                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.LEFT, x)
+                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.TOP, y)
+                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.RIGHT, 0)
+                    Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.BOTTOM, 0)
+                    self.win.set_size_request(w, -1)
+                    self.win.set_default_size(w, -1)
+                    self.win.add_css_class("osk-floating")
+                    self.win.remove_css_class("osk-compact")
+                    self.win.remove_css_class("osk-mini")
+                    density = floating_size_class(w)
+                    if density:
+                        self.win.add_css_class(density)
+                else:
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, False)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+                    Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+                    for edge in (
+                        Gtk4LayerShell.Edge.LEFT,
+                        Gtk4LayerShell.Edge.TOP,
+                        Gtk4LayerShell.Edge.RIGHT,
+                        Gtk4LayerShell.Edge.BOTTOM,
+                    ):
+                        Gtk4LayerShell.set_margin(self.win, edge, 0)
+                    if mon_w > 0:
+                        self.win.set_size_request(mon_w, -1)
+                        self.win.set_default_size(mon_w, -1)
+                    self.win.remove_css_class("osk-floating")
+                    self.win.remove_css_class("osk-mini")
+                    if is_compact_viewport(mon_w, mon_h):
+                        self.win.add_css_class("osk-compact")
+                    else:
+                        self.win.remove_css_class("osk-compact")
             else:
-                self.win.remove_css_class("osk-compact")
+                if mon_w > 0:
+                    self.win.set_size_request(mon_w, -1)
+                    self.win.set_default_size(mon_w, -1)
+
+            if self.drag_handle is not None:
+                self.drag_handle.set_visible(floating)
+            if self.shrink_btn is not None:
+                self.shrink_btn.set_visible(floating)
+            if self.grow_btn is not None:
+                self.grow_btn.set_visible(floating)
+            if self.im_btn is not None:
+                self.im_btn.set_visible(not floating)
+            if self.mode_btn is not None:
+                self.mode_btn.set_label("底" if floating else "浮")
+
+            if remap_if_visible and self._visible:
+                self.win.set_visible(False)
+                if not self._present_pending:
+                    self._present_pending = True
+                    GLib.idle_add(self._present_surface)
+
+        def _toggle_mode(self) -> None:
+            self._mode = "docked" if self._mode == "floating" else "floating"
+            self._apply_layout(remap_if_visible=True)
+            self._persist_state()
+
+        def _resize_float(self, delta: int) -> None:
+            if self._mode != "floating":
+                return
+            mon_w, mon_h = self._get_monitor_geometry()
+            cur_w, cur_x, cur_y = clamp_float_geometry(
+                mon_w, mon_h, self._float_w, self._float_x, self._float_y
+            )
+            new_w, new_x, new_y = clamp_float_geometry(mon_w, mon_h, cur_w + delta, cur_x, cur_y)
+            self._float_w = new_w
+            self._float_x = new_x
+            self._float_y = new_y
+            self._apply_layout(remap_if_visible=True)
+            self._persist_state()
+
+        def _on_drag_begin(self, _gesture, _start_x: float, _start_y: float) -> None:
+            self._dragging = True
+
+        def _on_drag_update(self, _gesture, off_x: float, off_y: float) -> None:
+            if not self._dragging or self._mode != "floating" or self.win is None:
+                return
+            if abs(off_x) < 2 and abs(off_y) < 2:
+                return
+            mon_w, mon_h = self._get_monitor_geometry()
+            cur_w, cur_x, cur_y = clamp_float_geometry(
+                mon_w, mon_h, self._float_w, self._float_x, self._float_y
+            )
+            est_h = 200 if cur_w <= 460 else 230
+            w, nx, ny = clamp_float_geometry(
+                mon_w,
+                mon_h,
+                cur_w,
+                cur_x + int(round(off_x)),
+                cur_y + int(round(off_y)),
+                est_h=est_h,
+            )
+            self._float_w = w
+            self._float_x = nx
+            self._float_y = ny
+            if Gtk4LayerShell.is_supported():
+                Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.LEFT, nx)
+                Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.TOP, ny)
+
+        def _on_drag_end(self, _gesture, _off_x: float, _off_y: float) -> None:
+            self._dragging = False
+            self._persist_state()
 
         def _make_button(
             self,
@@ -593,7 +904,7 @@ def run_app() -> int:
             btn.set_can_focus(False)
             btn.set_focus_on_click(False)
             btn.set_hexpand(True)
-            btn.set_size_request(max(20, int(round(weight * 28))), -1)
+            btn.set_size_request(max(18, int(round(weight * 20))), -1)
             for cls in css_classes:
                 btn.add_css_class(cls)
             if repeat_token is not None:
@@ -608,9 +919,22 @@ def run_app() -> int:
             return btn
 
         def _build_topbar(self) -> Gtk.Box:
-            bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             bar.set_name("osk-topbar")
             bar.set_hexpand(True)
+
+            drag_handle = Gtk.Label(label="⠿")
+            drag_handle.set_name("osk-drag-handle")
+            drag_handle.set_focusable(False)
+            drag_handle.set_visible(self._mode == "floating")
+            drag = Gtk.GestureDrag()
+            drag.set_button(1)
+            drag.connect("drag-begin", self._on_drag_begin)
+            drag.connect("drag-update", self._on_drag_update)
+            drag.connect("drag-end", self._on_drag_end)
+            drag_handle.add_controller(drag)
+            self.drag_handle = drag_handle
+            bar.append(drag_handle)
 
             preedit = Gtk.Label(label="")
             preedit.set_name("osk-preedit")
@@ -625,7 +949,7 @@ def run_app() -> int:
             scroll.set_propagate_natural_height(True)
             scroll.set_focusable(False)
 
-            cand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            cand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             cand_box.set_name("osk-candidates")
             scroll.set_child(cand_box)
             self.cand_box = cand_box
@@ -636,6 +960,7 @@ def run_app() -> int:
             )
             prev_btn.set_hexpand(False)
             prev_btn.set_sensitive(False)
+            prev_btn.set_visible(False)
             self.prev_btn = prev_btn
             bar.append(prev_btn)
 
@@ -644,25 +969,53 @@ def run_app() -> int:
             )
             next_btn.set_hexpand(False)
             next_btn.set_sensitive(False)
+            next_btn.set_visible(False)
             self.next_btn = next_btn
             bar.append(next_btn)
 
+            shrink_btn = self._make_button(
+                "−", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(-FLOAT_STEP)
+            )
+            shrink_btn.set_hexpand(False)
+            shrink_btn.set_visible(self._mode == "floating")
+            self.shrink_btn = shrink_btn
+            bar.append(shrink_btn)
+
+            grow_btn = self._make_button(
+                "+", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(FLOAT_STEP)
+            )
+            grow_btn.set_hexpand(False)
+            grow_btn.set_visible(self._mode == "floating")
+            self.grow_btn = grow_btn
+            bar.append(grow_btn)
+
+            mode_btn = self._make_button(
+                "底" if self._mode == "floating" else "浮",
+                ["osk-tool"],
+                weight=0.75,
+                on_click=lambda _b: self._toggle_mode(),
+            )
+            mode_btn.set_hexpand(False)
+            self.mode_btn = mode_btn
+            bar.append(mode_btn)
+
             im_btn = self._make_button(
-                "EN", ["osk-tool"], weight=0.9, on_click=lambda _b: self._toggle_im()
+                "EN", ["osk-tool"], weight=0.85, on_click=lambda _b: self._toggle_im()
             )
             im_btn.set_hexpand(False)
+            im_btn.set_visible(self._mode != "floating")
             self.im_btn = im_btn
             bar.append(im_btn)
 
             fn_btn = self._make_button(
-                "Fn", ["osk-tool"], weight=0.8, on_click=lambda _b: self._toggle_fn_page()
+                "Fn", ["osk-tool"], weight=0.75, on_click=lambda _b: self._toggle_fn_page()
             )
             fn_btn.set_hexpand(False)
             self.fn_btn = fn_btn
             bar.append(fn_btn)
 
             hide_btn = self._make_button(
-                "✕", ["osk-tool"], weight=0.75, on_click=lambda _b: self._hide_keyboard()
+                "✕", ["osk-tool"], weight=0.7, on_click=lambda _b: self._hide_keyboard()
             )
             hide_btn.set_hexpand(False)
             bar.append(hide_btn)
@@ -711,8 +1064,8 @@ def run_app() -> int:
 
             # Row 3: asdf (slightly inset for natural thumb reach)
             r3 = self._make_row()
-            r3.set_margin_start(18)
-            r3.set_margin_end(18)
+            r3.set_margin_start(10)
+            r3.set_margin_end(10)
             r3.set_homogeneous(True)
             for ch in "asdfghjkl":
                 r3.append(self._build_key_button(ch))
@@ -966,8 +1319,10 @@ def run_app() -> int:
                     child = nxt
             if self.prev_btn is not None:
                 self.prev_btn.set_sensitive(False)
+                self.prev_btn.set_visible(False)
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(False)
+                self.next_btn.set_visible(False)
 
         def _set_candidates(
             self,
@@ -993,10 +1348,13 @@ def run_app() -> int:
                     btn.add_css_class("osk-cand-active")
                 btn.connect("clicked", lambda _b, i=idx: self._call_backend("SelectCandidate", GLib.Variant("(i)", (i,))))
                 self.cand_box.append(btn)
+            show_paging = bool(has_prev or has_next)
             if self.prev_btn is not None:
                 self.prev_btn.set_sensitive(bool(has_prev))
+                self.prev_btn.set_visible(show_paging)
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(bool(has_next))
+                self.next_btn.set_visible(show_paging)
 
         # --- Key repeat for BackSpace ---
 
@@ -1192,6 +1550,61 @@ def run_app() -> int:
                 None,
                 None,
             )
+            ctrl_iface_info = self.ctrl_node_info.lookup_interface(OSK_CTRL_IFACE)
+            self.ctrl_reg_id = conn.register_object(
+                OSK_CTRL_PATH,
+                ctrl_iface_info,
+                self._handle_ctrl_call,
+                None,
+                None,
+            )
+
+        def _handle_ctrl_call(
+            self,
+            _conn: Gio.DBusConnection,
+            _sender: str,
+            _obj_path: str,
+            _iface_name: str,
+            method_name: str,
+            parameters: GLib.Variant,
+            invocation: Gio.DBusMethodInvocation,
+        ) -> None:
+            if method_name == "SetMode":
+                mode = parameters.unpack()[0]
+                if mode not in ("docked", "floating"):
+                    invocation.return_dbus_error(
+                        f"{OSK_CTRL_IFACE}.InvalidArgs",
+                        f"Invalid mode: {mode}",
+                    )
+                    return
+                self._mode = mode
+                self._apply_layout(remap_if_visible=True)
+                self._persist_state()
+                invocation.return_value(None)
+            elif method_name == "SetFloatGeometry":
+                req_w, req_x, req_y = parameters.unpack()
+                mon_w, mon_h = self._get_monitor_geometry()
+                cur_x = self._float_x if req_x < 0 else req_x
+                cur_y = self._float_y if req_y < 0 else req_y
+                cur_w = self._float_w if req_w <= 0 else req_w
+                w, x, y = clamp_float_geometry(mon_w, mon_h, cur_w, cur_x, cur_y)
+                self._float_w = w
+                self._float_x = x
+                self._float_y = y
+                self._apply_layout(remap_if_visible=True)
+                self._persist_state()
+                invocation.return_value(None)
+            elif method_name == "GetState":
+                mon_w, mon_h = self._get_monitor_geometry()
+                w, x, y = clamp_float_geometry(
+                    mon_w, mon_h, self._float_w, self._float_x, self._float_y
+                )
+                invocation.return_value(GLib.Variant("(siii)", (self._mode, w, x, y)))
+            else:
+                invocation.return_dbus_error(
+                    f"{OSK_CTRL_IFACE}.UnknownMethod",
+                    f"Unknown method: {method_name}",
+                )
 
         def _on_name_acquired(self, _conn: Gio.DBusConnection, _name: str) -> None:
             self._refresh_current_im()
