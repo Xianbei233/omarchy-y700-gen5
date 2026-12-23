@@ -1,0 +1,25 @@
+post_install() {
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  # Mask units that conflict with TB323FU ABL ext4 boot or crash the SoC modem.
+  # rmtfs -s starts the modem, and a modem crash resets the entire SoC on TB323FU.
+  systemctl mask \
+    omarchy-shutdown-ramfs.timer \
+    omarchy-shutdown-ramfs.service \
+    omarchy-provision-owner.service \
+    rmtfs.service \
+    tqftpserv.service \
+    bootmac-bluetooth.service >/dev/null 2>&1 || true
+
+  # Ensure safety-critical speaker protection filter stays globally enabled for users.
+  if [ -e /usr/lib/systemd/user/tb323fu-speaker-gain.service ] || \
+     [ -e /etc/systemd/user/tb323fu-speaker-gain.service ]; then
+    systemctl --global enable tb323fu-speaker-gain.service >/dev/null 2>&1 || true
+  fi
+}
+
+post_upgrade() {
+  post_install
+}

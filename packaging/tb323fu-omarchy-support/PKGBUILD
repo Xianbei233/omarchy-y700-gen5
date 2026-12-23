@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+# TB323FU (Lenovo Legion Y700 Gen 5 / baldur) Omarchy 4.6.2 tablet adaptation package.
+pkgname=tb323fu-omarchy-support
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Omarchy 4.6.2 tablet adaptation (Hyprland Lua, autorotate, OSK, refresh rate, Chrome wrapper, Quickshell widget) for TB323FU'
+arch=('any')
+url='https://github.com/joonhoekim/tb323fu-linux'
+license=('MIT')
+depends=(
+  'bash'
+  'python'
+  'python-gobject'
+  'glib2'
+  'hyprland'
+  'quickshell'
+  'squeekboard'
+  'iio-sensor-proxy'
+  'polkit'
+)
+optdepends=(
+  'tb323fu-helper: charge limit, bypass charging, tap-to-wake, torch, performance profiles, switch to Android'
+  'tb323fu-platform: udev rules, audio/UCM, speaker protection, emergency key'
+  'lisgd: touchscreen edge and multi-finger swipe gestures'
+  'google-chrome: Wayland touch/IME launcher wrapper'
+  'libnotify: desktop notification fallback when omarchy-notification-send is absent'
+)
+backup=(
+  'etc/tb323fu/tablet-display.conf'
+  'etc/tb323fu/chrome.conf'
+)
+install=tb323fu-omarchy-support.install
+
+package() {
+  local _tree="${startdir}/tree"
+  cp -a "${_tree}/." "${pkgdir}/"
+  find "${pkgdir}" -type d -name '__pycache__' -exec rm -rf {} +
+
+  # Ensure executables carry 0755 permissions
+  local _bin
+  for _bin in "${pkgdir}"/usr/bin/*; do
+    [ -f "${_bin}" ] && chmod 0755 "${_bin}"
+  done
+
+  install -Dm644 "${startdir}/../../LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

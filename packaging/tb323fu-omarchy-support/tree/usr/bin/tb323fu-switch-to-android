@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Safely switch TB323FU back to Android via tb323fu-ctl or verified back-to-android.
+# Refuses to write boot_a when /etc/tb323fu/android-boot.sha256 is missing or invalid.
+HASH_FILE="${TB323FU_ANDROID_HASH_FILE:-/etc/tb323fu/android-boot.sha256}"
+
+notify_err() {
+  MSG="$1"
+  printf 'tb323fu-switch-to-android: %s\n' "$MSG" >&2
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    omarchy-notification-send "TB323FU" "$MSG"
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "TB323FU" "$MSG"
+  fi
+}
+
+if [ ! -r "$HASH_FILE" ]; then
+  notify_err "缺少 $HASH_FILE，已拒绝切回 Android"
+  exit 1
+fi
+
+HASH=$(tr -d '[:space:]' < "$HASH_FILE")
+if [ "${#HASH}" -ne 64 ]; then
+  notify_err "android-boot.sha256 长度无效（需 64 位 SHA-256），已中止"
+  exit 1
+fi
+
+if [ "${TB323FU_DRY_RUN:-0}" = "1" ]; then
+  printf 'DRY_RUN hash=%s\n' "$HASH"
+  exit 0
+fi
+
+if command -v tb323fu-ctl >/dev/null 2>&1; then
+  exec tb323fu-ctl android --yes
+fi
+
+if [ -x /usr/local/sbin/back-to-android ]; then
+  exec pkexec /usr/local/sbin/back-to-android "$HASH"
+fi
+
+notify_err "未找到 tb323fu-ctl 或 /usr/local/sbin/back-to-android"
+exit 1

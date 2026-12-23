@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=旋转锁定
+Name[en]=Toggle Auto-Rotation Lock
+Comment=锁定或恢复 TB323FU 屏幕自动旋转
+Exec=/usr/bin/tb323fu-autorotate-toggle
+Icon=object-rotate-right
+Terminal=false
+Categories=Utility;

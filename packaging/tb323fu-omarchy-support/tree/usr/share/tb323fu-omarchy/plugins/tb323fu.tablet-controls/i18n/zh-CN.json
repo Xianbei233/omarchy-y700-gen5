@@ -1,0 +1,19 @@
+{
+  "tooltip": "TB323FU 平板控制",
+  "title": "TB323FU 平板控制",
+  "osk": "屏幕键盘",
+  "rotate": "旋转锁",
+  "refresh": "刷新率",
+  "perf": "性能模式",
+  "perf_saver": "节能",
+  "perf_balanced": "均衡",
+  "perf_max": "性能",
+  "bypass_on": "开启旁路充电",
+  "bypass_off": "关闭旁路充电",
+  "dt2w_on": "开启双击亮屏",
+  "dt2w_off": "关闭双击亮屏",
+  "torch_on": "手电筒开",
+  "torch_off": "手电筒关",
+  "android": "切回 Android",
+  "android_confirm": "再次点击确认切回 Android"
+}

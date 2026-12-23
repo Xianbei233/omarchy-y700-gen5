@@ -1,0 +1,34 @@
+# Build & staging outputs
+build/
+work/
+cache/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.pkg.tar.gz
+*.img
+*.img.gz
+*.img.zst
+*.squashfs
+*.simg
+*.deb
+
+# makepkg temp dirs
+packaging/*/src/
+packaging/*/pkg/
+
+# Per-device secrets, dumps & firmware blobs (never commit)
+bt-address
+wifi-address
+android-boot.sha256
+emergency-key.conf
+firmware/
+*.bin
+*.mbn
+*.elf
+*.efi
+*.log
+
+# Python / editor temp
+__pycache__/
+*.py[cod]
+.DS_Store

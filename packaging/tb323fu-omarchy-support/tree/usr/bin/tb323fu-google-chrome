@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Single-token Google Chrome launcher wrapper for TB323FU (Adreno 840 / Wayland).
+# Compatible with Omarchy's omarchy-launch-browser / omarchy-launch-webapp Exec= parsing.
+CONF="${TB323FU_CHROME_CONF:-/etc/tb323fu/chrome.conf}"
+REAL_CHROME="${TB323FU_CHROME_REAL:-/usr/bin/google-chrome-stable}"
+
+ENABLE_FD_FLUSH=0
+ENABLE_VAAPI=1
+if [ -r "$CONF" ]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+fi
+
+if [ "$ENABLE_FD_FLUSH" = "1" ]; then
+  export FD_MESA_DEBUG="${FD_MESA_DEBUG:+${FD_MESA_DEBUG},}flush"
+fi
+
+set -- \
+  --ozone-platform=wayland \
+  --enable-wayland-ime \
+  --touch-events=enabled \
+  "$@"
+
+if [ "$ENABLE_VAAPI" = "1" ]; then
+  set -- --enable-features=VaapiVideoDecoder,VaapiIgnoreDriverChecks "$@"
+fi
+
+if [ "${TB323FU_CHROME_PRINT:-0}" = "1" ]; then
+  printf 'FD_MESA_DEBUG=%s\n' "${FD_MESA_DEBUG:-}"
+  printf '%s\n' "$@"
+  exit 0
+fi
+
+exec "$REAL_CHROME" "$@"

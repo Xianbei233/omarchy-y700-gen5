@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=切回 Android
+Name[en]=Switch to Android
+Comment=从 boot_b 校验并恢复 Android 引导到 boot_a 后重启
+Exec=/usr/bin/tb323fu-switch-to-android
+Icon=system-reboot
+Terminal=false
+Categories=System;

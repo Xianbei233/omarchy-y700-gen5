@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Manually toggle the Wayland on-screen keyboard (squeekboard) on TB323FU.
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
+
+mkdir -p "$RUNTIME_DIR"
+touch "$MANUAL_FLAG"
+
+if pgrep -x squeekboard >/dev/null 2>&1; then
+  pkill -x squeekboard 2>/dev/null || true
+else
+  if command -v squeekboard >/dev/null 2>&1; then
+    setsid squeekboard >/dev/null 2>&1 &
+  fi
+fi

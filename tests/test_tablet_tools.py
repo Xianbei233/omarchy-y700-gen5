@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline unit tests for omarchy-y700-gen5 scripts, configs, and plugin metadata."""
+
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TREE = REPO_ROOT / "packaging" / "tb323fu-omarchy-support" / "tree"
+BIN = TREE / "usr" / "bin"
+
+
+def load_python_script(name, path):
+    loader = SourceFileLoader(name, str(path))
+    spec = spec_from_loader(name, loader)
+    mod = module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestSourceJson(unittest.TestCase):
+    def setUp(self):
+        self.data = json.loads(
+            (REPO_ROOT / "packaging" / "omarchy-desktop" / "source.json").read_text(encoding="utf-8")
+        )
+
+    def test_no_conflicting_packages_in_lists(self):
+        excluded = set(self.data["excluded_packages"])
+        core = set(self.data["core_packages"])
+        extra = set(self.data["extra_packages"])
+        for forbidden in ("linux-aarch64", "mkinitcpio", "omarchy-power-profiles-daemon", "limine", "snapper"):
+            self.assertIn(forbidden, excluded)
+            self.assertNotIn(forbidden, core)
+            self.assertNotIn(forbidden, extra)
+
+    def test_safety_and_tablet_packages_present(self):
+        core = set(self.data["core_packages"])
+        for required in (
+            "omarchy",
+            "omarchy-settings",
+            "omarchy-keyring",
+            "hyprland",
+            "quickshell",
+            "squeekboard",
+            "iio-sensor-proxy",
+            "swh-plugins",
+            "pipewire",
+            "wireplumber",
+            "alsa-ucm-conf",
+            "fcitx5",
+        ):
+            self.assertIn(required, core)
+
+    def test_ignore_packages_protect_tb323fu(self):
+        ignore = set(self.data["ignore_packages"])
+        for pkg in ("linux-aarch64", "mkinitcpio", "tb323fu-platform", "tb323fu-helper", "tb323fu-omarchy-support"):
+            self.assertIn(pkg, ignore)
+
+
+class TestPluginMetadata(unittest.TestCase):
+    def setUp(self):
+        self.plugin = TREE / "usr" / "share" / "tb323fu-omarchy" / "plugins" / "tb323fu.tablet-controls"
+
+    def test_manifest_and_i18n(self):
+        manifest = json.loads((self.plugin / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schemaVersion"], 1)
+        self.assertEqual(manifest["id"], "tb323fu.tablet-controls")
+        self.assertIn("bar-widget", manifest["kinds"])
+        self.assertTrue((self.plugin / manifest["entryPoints"]["barWidget"]).is_file())
+
+        zh = json.loads((self.plugin / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+        en = json.loads((self.plugin / "i18n" / "en.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(zh.keys()), set(en.keys()))
+        self.assertIn("android_confirm", zh)
+
+    def test_qml_has_no_reserved_property_collisions_or_idle_timers(self):
+        qml = (self.plugin / "BarWidget.qml").read_text(encoding="utf-8")
+        for forbidden in ("property int state", "property bool visible", "property bool enabled", "Timer {"):
+            self.assertNotIn(forbidden, qml)
+        self.assertIn("import qs.Commons as Commons", qml)
+
+
+class TestAutorotate(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_python_script("tb323fu_hypr_autorotate", BIN / "tb323fu-hypr-autorotate")
+        self.cfg = self.mod.parse_kv_file(TREE / "etc" / "tb323fu" / "tablet-display.conf")
+
+    def test_ignores_undefined_wake_reading(self):
+        for val in ("", "undefined", "Undefined", "unknown", None):
+            self.assertTrue(self.mod.should_ignore_orientation(val))
+            self.assertIsNone(self.mod.orientation_to_transform(val, self.cfg))
+
+    def test_orientation_mapping(self):
+        self.assertEqual(self.mod.orientation_to_transform("normal", self.cfg), 1)
+        self.assertEqual(self.mod.orientation_to_transform("right-up", self.cfg), 0)
+        self.assertEqual(self.mod.orientation_to_transform("bottom-up", self.cfg), 3)
+        self.assertEqual(self.mod.orientation_to_transform("left-up", self.cfg), 2)
+
+    def test_batch_updates_monitor_touch_and_tablet(self):
+        batch = self.mod.build_hyprctl_batch("DSI-1", 3, scale=2, width=1904, height=3040, refresh=120)
+        self.assertIn("keyword monitor DSI-1,1904x3040@120,auto,2,transform,3", batch)
+        self.assertIn("keyword input:touchdevice:output DSI-1", batch)
+        self.assertIn("keyword input:touchdevice:transform 3", batch)
+        self.assertIn("keyword input:tablet:output DSI-1", batch)
+        self.assertIn("keyword input:tablet:transform 3", batch)
+
+    def test_lock_file_blocks_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, XDG_RUNTIME_DIR=tmp)
+            lock = Path(tmp) / "tb323fu-autorotate-locked"
+            lock.touch()
+            old = os.environ.get("XDG_RUNTIME_DIR")
+            os.environ["XDG_RUNTIME_DIR"] = tmp
+            try:
+                last, applied = self.mod.apply_transform("right-up", self.cfg, dry_run=True, last_transform=1)
+                self.assertFalse(applied)
+                self.assertEqual(last, 1)
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old
+            self.assertEqual(env["XDG_RUNTIME_DIR"], tmp)
+
+
+class TestRefreshCycle(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_python_script("tb323fu_refresh_cycle", BIN / "tb323fu-refresh-cycle")
+
+    def test_cycles_rates(self):
+        rates = [90, 120, 144, 164]
+        self.assertEqual(self.mod.pick_next_rate(90, rates), 120)
+        self.assertEqual(self.mod.pick_next_rate(120.02, rates), 144)
+        self.assertEqual(self.mod.pick_next_rate(144, rates), 164)
+        self.assertEqual(self.mod.pick_next_rate(164, rates), 90)
+        self.assertEqual(self.mod.pick_next_rate(None, rates), 90)
+
+    def test_preserves_scale_and_transform(self):
+        cmd = self.mod.build_monitor_cmd("DSI-1", 1904, 3040, 144, 2, 3)
+        self.assertEqual(cmd, "keyword monitor DSI-1,1904x3040@144,auto,2,transform,3")
+
+
+class TestChromeAndSwitchWrappers(unittest.TestCase):
+    def test_chrome_wrapper_flags_and_optional_fd_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "chrome.conf"
+            conf.write_text("ENABLE_FD_FLUSH=1\nENABLE_VAAPI=1\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                TB323FU_CHROME_CONF=str(conf),
+                TB323FU_CHROME_PRINT="1",
+            )
+            out = subprocess.check_output(
+                [str(BIN / "tb323fu-google-chrome"), "--app=https://example.com"],
+                env=env,
+                text=True,
+            )
+            self.assertIn("FD_MESA_DEBUG=flush", out)
+            self.assertIn("--touch-events=enabled", out)
+            self.assertIn("--enable-wayland-ime", out)
+            self.assertIn("--ozone-platform=wayland", out)
+            self.assertIn("VaapiVideoDecoder", out)
+            self.assertIn("--app=https://example.com", out)
+
+    def test_switch_to_android_refuses_missing_or_bad_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.sha256"
+            res = subprocess.run(
+                [str(BIN / "tb323fu-switch-to-android")],
+                env=dict(os.environ, TB323FU_ANDROID_HASH_FILE=str(missing), PATH="/usr/bin:/bin"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+            bad = Path(tmp) / "bad.sha256"
+            bad.write_text("deadbeef\n", encoding="utf-8")
+            res2 = subprocess.run(
+                [str(BIN / "tb323fu-switch-to-android")],
+                env=dict(os.environ, TB323FU_ANDROID_HASH_FILE=str(bad), PATH="/usr/bin:/bin"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+
+            good = Path(tmp) / "good.sha256"
+            digest = "a" * 64
+            good.write_text(f"{digest}\n", encoding="utf-8")
+            res3 = subprocess.run(
+                [str(BIN / "tb323fu-switch-to-android")],
+                env=dict(
+                    os.environ,
+                    TB323FU_ANDROID_HASH_FILE=str(good),
+                    TB323FU_DRY_RUN="1",
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res3.returncode, 0)
+            self.assertIn(digest, res3.stdout)
+
+
+class TestCheckTabletPreflight(unittest.TestCase):
+    def test_slot_b_fails_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_adb = Path(tmp) / "adb"
+            fake_adb.write_text(
+                """#!/bin/sh
+case "$*" in
+  *"devices"*) printf 'List of devices attached\\nHA2FMRRH\\tdevice\\n' ;;
+  *"ro.product.model"*) echo 'TB323FU' ;;
+  *"ro.build.display.id"*) echo 'ZUXOS_2.0.12.088_ST_260610' ;;
+  *"ro.boot.slot_suffix"*) echo '_b' ;;
+  *"ro.boot.verifiedbootstate"*) echo 'green' ;;
+  *"ro.boot.flash.locked"*) echo '1' ;;
+  *"dumpsys battery"*) echo '  level: 85' ;;
+  *"su -c id"*) echo '' ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_adb.chmod(0o755)
+            res = subprocess.run(
+                [str(REPO_ROOT / "tools" / "check-tablet.sh")],
+                env=dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("_b", res.stderr)
+
+    def test_slot_a_with_verified_fw_passes_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_adb = Path(tmp) / "adb"
+            fake_adb.write_text(
+                """#!/bin/sh
+case "$*" in
+  *"devices"*) printf 'List of devices attached\\nHA2FMRRH\\tdevice\\n' ;;
+  *"ro.product.model"*) echo 'TB323FU' ;;
+  *"ro.build.display.id"*) echo 'ZUXOS_2.0.12.088_ST_260610' ;;
+  *"ro.boot.slot_suffix"*) echo '_a' ;;
+  *"ro.boot.verifiedbootstate"*) echo 'green' ;;
+  *"ro.boot.flash.locked"*) echo '1' ;;
+  *"dumpsys battery"*) echo '  level: 85' ;;
+  *"su -c id"*) echo 'uid=0(root) gid=0(root)' ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_adb.chmod(0o755)
+            res = subprocess.run(
+                [str(REPO_ROOT / "tools" / "check-tablet.sh")],
+                env=dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""TB323FU Hyprland auto-rotation daemon using net.hadess.SensorProxy.
+
+- Reads /etc/tb323fu/tablet-display.conf for monitor name, portrait-native
+  orientation mapping, debounce interval, and external-keyboard lock policy.
+- Ignores transient "undefined" readings emitted right after screen wake
+  (lesson learned from Y700-Next/linux/display/rotsync).
+- Atomically rotates display, touchscreen, and tablet/stylus coordinates via
+  `hyprctl --batch`.
+- Listens for SIGUSR1 to immediately re-apply the current orientation (sent
+  by tb323fu-autorotate-toggle when unlocking rotation).
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+
+SENSOR_BUS = "net.hadess.SensorProxy"
+SENSOR_PATH = "/net/hadess/SensorProxy"
+SENSOR_IFACE = "net.hadess.SensorProxy"
+
+DEFAULT_CONFIG_PATH = Path("/etc/tb323fu/tablet-display.conf")
+
+DEFAULT_CONFIG = {
+    "MONITOR_NAME": "DSI-1",
+    "DEFAULT_SCALE": "2",
+    "DEFAULT_REFRESH_HZ": "120",
+    "DEFAULT_TRANSFORM": "1",
+    "ORIENT_NORMAL": "1",
+    "ORIENT_RIGHT_UP": "0",
+    "ORIENT_BOTTOM_UP": "3",
+    "ORIENT_LEFT_UP": "2",
+    "DEBOUNCE_MS": "350",
+    "LOCK_LANDSCAPE_WITH_KEYBOARD": "0",
+}
+
+ORIENT_KEYS = {
+    "normal": "ORIENT_NORMAL",
+    "right-up": "ORIENT_RIGHT_UP",
+    "bottom-up": "ORIENT_BOTTOM_UP",
+    "left-up": "ORIENT_LEFT_UP",
+}
+
+IGNORED_KEYBOARD_KEYWORDS = (
+    "gpio-keys",
+    "pmic_resin",
+    "pwrkey",
+    "power button",
+    "volume",
+    "headset",
+    "nvt",
+    "novatek",
+    "goodix",
+    "lid switch",
+    "hall",
+)
+
+
+def parse_kv_file(path):
+    cfg = dict(DEFAULT_CONFIG)
+    p = Path(path)
+    if not p.is_file():
+        return cfg
+    try:
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def runtime_dir():
+    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+
+
+def lock_file_path():
+    return runtime_dir() / "tb323fu-autorotate-locked"
+
+
+def pid_file_path():
+    return runtime_dir() / "tb323fu-hypr-autorotate.pid"
+
+
+def should_ignore_orientation(orientation):
+    if not orientation:
+        return True
+    norm = str(orientation).strip().lower()
+    return norm in ("undefined", "unknown", "none", "")
+
+
+def orientation_to_transform(orientation, cfg):
+    if should_ignore_orientation(orientation):
+        return None
+    key = ORIENT_KEYS.get(str(orientation).strip().lower())
+    if not key:
+        return None
+    try:
+        value = int(cfg.get(key, DEFAULT_CONFIG[key]))
+    except ValueError:
+        return None
+    if value not in (0, 1, 2, 3):
+        return None
+    return value
+
+
+def external_keyboard_attached(sys_input_root=Path("/sys/class/input")):
+    """Return True if a physical external keyboard looks attached."""
+    if not sys_input_root.is_dir():
+        return False
+    for name_path in sorted(sys_input_root.glob("input*/name")):
+        try:
+            name = name_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if not name or any(skip in name for skip in IGNORED_KEYBOARD_KEYWORDS):
+            continue
+        if "keyboard" in name or "kbd" in name:
+            # Verify EV_KEY capability bit exists
+            if (name_path.parent / "capabilities" / "key").is_file():
+                return True
+    return False
+
+
+def get_internal_monitor(monitor_name):
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        res = subprocess.run(
+            ["hyprctl", "-j", "monitors"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        monitors = json.loads(res.stdout)
+        for mon in monitors:
+            if mon.get("name") == monitor_name:
+                return mon
+        for mon in monitors:
+            if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
+                return mon
+    except Exception:
+        return None
+    return None
+
+
+def build_hyprctl_batch(monitor_name, transform, scale=2, width=None, height=None, refresh=None):
+    if width and height and refresh:
+        mode = f"{int(width)}x{int(height)}@{int(round(float(refresh)))}"
+    elif refresh:
+        mode = f"preferred@{int(round(float(refresh)))}"
+    else:
+        mode = "preferred"
+    return (
+        f"keyword monitor {monitor_name},{mode},auto,{scale},transform,{transform} ; "
+        f"keyword input:touchdevice:output {monitor_name} ; "
+        f"keyword input:touchdevice:transform {transform} ; "
+        f"keyword input:tablet:output {monitor_name} ; "
+        f"keyword input:tablet:transform {transform}"
+    )
+
+
+def apply_transform(orientation, cfg, *, dry_run=False, force=False, last_transform=None):
+    if not force and lock_file_path().exists():
+        return last_transform, False
+
+    if cfg.get("LOCK_LANDSCAPE_WITH_KEYBOARD", "0") == "1" and external_keyboard_attached():
+        try:
+            transform = int(cfg.get("DEFAULT_TRANSFORM", "1"))
+        except ValueError:
+            transform = 1
+    else:
+        transform = orientation_to_transform(orientation, cfg)
+        if transform is None:
+            return last_transform, False
+
+    if not force and transform == last_transform:
+        return last_transform, False
+
+    monitor_name = cfg.get("MONITOR_NAME", "DSI-1")
+    scale = cfg.get("DEFAULT_SCALE", "2")
+    width = height = refresh = None
+
+    if not dry_run:
+        mon = get_internal_monitor(monitor_name)
+        if not mon:
+            return last_transform, False
+        monitor_name = mon.get("name", monitor_name)
+        scale = mon.get("scale") or scale
+        width = mon.get("width")
+        height = mon.get("height")
+        refresh = mon.get("refreshRate")
+    else:
+        refresh = cfg.get("DEFAULT_REFRESH_HZ", "120")
+
+    batch = build_hyprctl_batch(
+        monitor_name,
+        transform,
+        scale=scale,
+        width=width,
+        height=height,
+        refresh=refresh,
+    )
+    if dry_run:
+        print(batch)
+        return transform, True
+
+    try:
+        res = subprocess.run(
+            ["hyprctl", "--batch", batch],
+            check=False,
+            timeout=3,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return transform, True
+    except Exception as exc:
+        print(f"tb323fu-hypr-autorotate: {exc}", file=sys.stderr, flush=True)
+    return last_transform, False
+
+
+def run_daemon(cfg):
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return 0
+
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import GLib, Gio
+
+    debounce_ms = max(0, int(cfg.get("DEBOUNCE_MS", "350") or "350"))
+    state = {"last_transform": None, "pending_source": None, "pending_orient": None}
+
+    pf = pid_file_path()
+    try:
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    proxy = Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        SENSOR_BUS,
+        SENSOR_PATH,
+        SENSOR_IFACE,
+        None,
+    )
+
+    try:
+        proxy.call_sync("ClaimAccelerometer", None, Gio.DBusCallFlags.NONE, 2000, None)
+    except GLib.Error as exc:
+        print(f"tb323fu-hypr-autorotate: ClaimAccelerometer unavailable: {exc}", file=sys.stderr, flush=True)
+
+    def apply_now(orient, force=False):
+        state["pending_source"] = None
+        if should_ignore_orientation(orient):
+            return False
+        new_t, _ = apply_transform(
+            orient, cfg, force=force, last_transform=state["last_transform"]
+        )
+        state["last_transform"] = new_t
+        return False
+
+    def schedule_orientation(orient):
+        if should_ignore_orientation(orient):
+            return
+        state["pending_orient"] = orient
+        if state["pending_source"] is not None:
+            GLib.source_remove(state["pending_source"])
+            state["pending_source"] = None
+        if debounce_ms == 0:
+            apply_now(orient)
+        else:
+            state["pending_source"] = GLib.timeout_add(
+                debounce_ms, lambda: apply_now(state["pending_orient"])
+            )
+
+    def read_current_and_apply(force=False):
+        try:
+            prop = proxy.get_cached_property("AccelerometerOrientation")
+            if prop:
+                apply_now(prop.get_string(), force=force)
+        except Exception:
+            pass
+        return False
+
+    def on_props_changed(_conn, _sender, _path, _iface, _signal, params):
+        _iface_name, changed, _invalidated = params.unpack()
+        if "AccelerometerOrientation" in changed:
+            schedule_orientation(changed["AccelerometerOrientation"])
+
+    bus.signal_subscribe(
+        SENSOR_BUS,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        SENSOR_PATH,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_props_changed,
+        None,
+    )
+
+    GLib.unix_signal_add(
+        GLib.PRIORITY_DEFAULT,
+        signal.SIGUSR1,
+        lambda: (read_current_and_apply(force=True) or True),
+    )
+    GLib.timeout_add(1500, read_current_and_apply)
+
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    finally:
+        try:
+            pf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="TB323FU Hyprland auto-rotation helper")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Config file path")
+    parser.add_argument("--apply-orientation", help="Apply a single orientation and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Print hyprctl batch without executing")
+    args = parser.parse_args(argv)
+
+    cfg = parse_kv_file(args.config)
+    if args.apply_orientation is not None:
+        _, applied = apply_transform(args.apply_orientation, cfg, dry_run=args.dry_run, force=True)
+        return 0 if applied else 1
+    return run_daemon(cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

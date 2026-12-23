@@ -1,0 +1,49 @@
+# TB323FU Omarchy 4.6.2 适配技术说明
+
+本文档说明 `omarchy-y700-gen5` 针对联想拯救者 Y700 第五代（`TB323FU` / `baldur`）的关键适配设计与原因。
+
+## 1. 显示面板、缩放与方向映射
+
+- 依据 `tb323fu-linux` 的 `kernel/dts/baldur-display.dtsi` 与 `docs/hardware-status.md`，TB323FU 内屏 `DSI-1` 为 CSOT / Novatek NT36523 双 DSI 面板，**物理分辨率为 `1904×3040`（竖屏原生）**，Linux 下提供 `90 / 120 / 144 / 164 Hz` 刷新率（`165 Hz` 以 `164 Hz` 暴露以避免水平消隐欠载）。
+- 默认缩放设为 `scale = 2`（整数缩放），横屏逻辑分辨率为 `1520×952`，在 8.8 英寸屏幕上字号与触控点击区域适中；外接 USB-C DisplayPort / HDMI 显示器保持 Omarchy 默认自动缩放。
+- 由于物理方向是竖屏原生，横屏对应 Hyprland `transform` 的 `1`（90°）或 `3`（270°）。所有默认参数和方向映射集中放在 `/etc/tb323fu/tablet-display.conf` 中，实机首启若方向反了，只需修改该文件并重启 `tb323fu-hypr-autorotate` 或 Hyprland。
+- 吸收 `Y700-Next/linux/display/rotsync` 的实机经验：`iio-sensor-proxy` 在熄屏唤醒瞬间可能先上报 `undefined` 方向。`tb323fu-hypr-autorotate` 会直接忽略 `undefined`，并对有效方向变更做 `350 ms` 防抖，避免亮屏瞬间画面乱转。
+- 触控（`NVTCapacitiveTouchScreen` / NT36536）与手写笔坐标在 `hypr-tablet.lua` 与每次旋转批处理中均显式绑定到 `DSI-1` 并同步 `transform`。
+
+## 2. 扬声器安全保护链（关键）
+
+- TB323FU 使用双扬声器 `AW882xx` 功放，与 `erhai` 的 6 扬声器拓扑完全不同。
+- `tb323fu-linux` 的 `tb323fu-audio.service` 默认把功放衰减设为安全值（`159`，约低 16 dB）。只有在用户级 `pipewire.service` 与保护滤波链 `effect_input.speakers` 正常建立后，`tb323fu-speaker-gain.service` 才会把功放切换到受保护响度（`21`）。
+- 因此构建脚本**强制启用** `--global enable tb323fu-speaker-gain`，并包含 `swh-plugins`、`pipewire`、`wireplumber`、`alsa-ucm-conf`、`alsa-utils`。不要绕过滤波链或直接调大 `aw_dev_*_volume`。
+
+## 3. 传感器（`hexagonrpcd` / SSC）补齐方案
+
+- Arch Linux ARM 官方仓库未提供 `hexagonrpcd` 与 `libhexagonrpc`。
+- `tools/build-omarchy-rootfs.sh` 提供两个可选参数：
+  - `--hexagonrpcd-from <DIR>`：从已安装 `hexagonrpcd` 的 arm64 根文件系统（如 Debian）拷贝二进制、共享库、systemd 单元与 udev 规则（与 `tb323fu-linux/rootfs/arch/build-rootfs.sh` 一致）。
+  - `--hexagonrpcd-deb <PATH...>`：从 Debian arm64 `.deb` 包直接解包到目标 rootfs，自动创建 `fastrpc` 系统用户并启用 `hexagonrpcd`。
+- 缺少 `hexagonrpcd` 时系统仍可正常启动，但加速度计/自动旋转/自动亮度不可用。
+
+## 4. 必须屏蔽的冲突服务
+
+| 服务 | 屏蔽原因 |
+| :--- | :--- |
+| `rmtfs.service`、`tqftpserv.service` | `tb323fu-linux` 明确警告 `rmtfs -s` 会拉起基带，基带崩溃会导致整颗 SoC 复位重启 |
+| `bootmac-bluetooth.service` | 使用 `tb323fu-btaddr.service` 读取设备专属 `/etc/tb323fu/bt-address` |
+| `omarchy-power-profiles-daemon`（排除安装） | 电源档位统一由 `tb323fu-helperd` 接管（控制 GPU/CPU 限频、板温策略、Wi-Fi 节能），避免双写冲突 |
+| `omarchy-shutdown-ramfs.{timer,service}` | ABL 直接从 `boot_a` 引导 ext4 根分区，不适用 UEFI/Limine/snapper 关机 ramfs |
+| `omarchy-provision-owner.service` | rootfs 构建阶段已完成用户预置与 `greetd` 自动登录 |
+
+## 5. Hyprland Lua 与 Quickshell 平板交互
+
+- Omarchy 4.6.2 使用 Hyprland 0.57.2 Lua 配置，`tb323fu-omarchy-support` 通过在 `/etc/skel/.config/hypr/hyprland.lua` 与用户 `~/.config/hypr/hyprland.lua` 末尾追加 `dofile("/usr/share/tb323fu-omarchy/hypr-tablet.lua")` 无侵入挂载。
+- 平板控制中心以原生 Quickshell Bar Widget + `PopupCard` 实现（`tb323fu.tablet-controls`），未展开时不启动任何后台轮询定时器；全部底层控制通过 `tb323fu-ctl` 和本包脚本完成，不直接写入受保护 sysfs 节点。
+- 触摸屏屏幕键盘使用 Arch ARM 官方源提供的 `squeekboard`（`1.43.1-6`），由 `tb323fu-osk-watcher` 检测外接物理键盘插拔自动管理；手动开关优先级高于自动逻辑。
+- 可选边缘/三指手势通过 `tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
+- Chrome 包装器 `/usr/bin/tb323fu-google-chrome` 保持单命令 `Exec=` 形式，兼容 `omarchy-launch-browser` / `omarchy-launch-webapp` 解析；默认注入 Wayland 原生、触控与 Wayland IME 参数，Adreno 840 若出现局部花屏可在 `/etc/tb323fu/chrome.conf` 开启 `ENABLE_FD_FLUSH=1`。
+
+## 6. pacman 更新保护
+
+- `/etc/pacman.conf` 中 `[omarchy]` 置顶，并排除 `linux-aarch64`、`mkinitcpio`、`mkinitcpio-busybox`。
+- 通过 `IgnorePkg = tb323fu-platform tb323fu-helper tb323fu-settings tb323fu-omarchy-support linux-aarch64 mkinitcpio` 防止系统滚动更新误装发行版内核或覆盖平板专用包。
+- 内核与驱动模块默认由 `boot_a` 镜像的 initramfs 共享挂载（`/lib/modules/$(uname -r)`），升级内核统一走 `tb323fu-ctl kernel`。

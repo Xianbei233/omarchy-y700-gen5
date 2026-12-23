@@ -1,0 +1,19 @@
+{
+  "tooltip": "TB323FU Tablet Controls",
+  "title": "TB323FU Tablet Controls",
+  "osk": "Keyboard",
+  "rotate": "Rotation Lock",
+  "refresh": "Refresh Rate",
+  "perf": "Performance",
+  "perf_saver": "Saver",
+  "perf_balanced": "Balanced",
+  "perf_max": "Max",
+  "bypass_on": "Bypass On",
+  "bypass_off": "Bypass Off",
+  "dt2w_on": "Tap Wake On",
+  "dt2w_off": "Tap Wake Off",
+  "torch_on": "Torch On",
+  "torch_off": "Torch Off",
+  "android": "Switch to Android",
+  "android_confirm": "Tap again to reboot into Android"
+}

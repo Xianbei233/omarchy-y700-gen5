@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Optional touchscreen gesture wrapper for TB323FU using lisgd.
+# Exits cleanly if lisgd is not installed or no Hyprland session is active.
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  exit 0
+fi
+if ! command -v lisgd >/dev/null 2>&1; then
+  exit 0
+fi
+
+# Find NT36536 / Novatek touchscreen event device if present.
+DEVICE="${TB323FU_TOUCH_DEVICE:-}"
+if [ -z "$DEVICE" ]; then
+  for n in /sys/class/input/input*/name; do
+    [ -r "$n" ] || continue
+    case "$(cat "$n" 2>/dev/null)" in
+      *NVT*|*Novatek*|*novatek*|*nt365*)
+        for ev in "${n%/name}"/event*; do
+          if [ -e "/dev/input/${ev##*/}" ]; then
+            DEVICE="/dev/input/${ev##*/}"
+            break 2
+          fi
+        done
+        ;;
+    esac
+  done
+fi
+
+[ -n "$DEVICE" ] || exit 0
+pkill -x lisgd 2>/dev/null || true
+
+# Gestures:
+#   - 3-finger swipe left/right: next/previous workspace
+#   - 1-finger bottom-edge swipe up: toggle on-screen keyboard
+#   - 1-finger top-edge swipe down: open Omarchy root menu
+exec lisgd -d "$DEVICE" \
+  -g "3,LR,*,M,hyprctl dispatch workspace r-1" \
+  -g "3,RL,*,M,hyprctl dispatch workspace r+1" \
+  -g "1,DU,B,S,/usr/bin/tb323fu-osk-toggle" \
+  -g "1,UD,T,S,hyprctl dispatch global omarchy:menu.root"

@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Watch external keyboard attach/detach on TB323FU and manage squeekboard.
+# Manual toggles via tb323fu-osk-toggle take priority until keyboard state changes.
+POLL_S=${TB323FU_OSK_POLL_S:-2}
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+MANUAL_FLAG="$RUNTIME_DIR/tb323fu-osk-manual"
+SYS_INPUT_ROOT=${TB323FU_SYS_INPUT_ROOT:-/sys/class/input}
+last=
+
+have_osk() {
+  command -v squeekboard >/dev/null 2>&1
+}
+
+keyboard_attached() {
+  for n in "$SYS_INPUT_ROOT"/input*/name; do
+    [ -r "$n" ] || continue
+    devname=$(tr '[:upper:]' '[:lower:]' < "$n" 2>/dev/null)
+    case "$devname" in
+      ""|*gpio-keys*|*pmic_resin*|*pwrkey*|*"power button"*|*volume*|*headset*|*nvt*|*novatek*|*goodix*|*"lid switch"*|*hall*)
+        continue
+        ;;
+      *keyboard*|*kbd*)
+        dir=${n%/name}
+        [ -r "$dir/capabilities/key" ] && return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+while :; do
+  if keyboard_attached; then
+    cur=attached
+  else
+    cur=detached
+  fi
+
+  if [ "$cur" != "$last" ]; then
+    last=$cur
+    rm -f "$MANUAL_FLAG"
+    case "$cur" in
+      attached)
+        pkill -x squeekboard 2>/dev/null || true
+        ;;
+      detached)
+        if have_osk && ! pgrep -x squeekboard >/dev/null 2>&1; then
+          setsid squeekboard >/dev/null 2>&1 &
+        fi
+        ;;
+    esac
+  fi
+  sleep "$POLL_S"
+done

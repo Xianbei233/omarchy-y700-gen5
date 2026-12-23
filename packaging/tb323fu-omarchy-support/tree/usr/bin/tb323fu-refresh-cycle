@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Cycle or set the TB323FU internal panel refresh rate while preserving scale and transform."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+DEFAULT_CONFIG_PATH = Path("/etc/tb323fu/tablet-display.conf")
+DEFAULT_RATES = [90, 120, 144, 164]
+
+
+def load_display_config(path):
+    cfg = {
+        "MONITOR_NAME": "DSI-1",
+        "DEFAULT_SCALE": "2",
+        "DEFAULT_TRANSFORM": "1",
+        "AVAILABLE_REFRESH_RATES": " ".join(str(r) for r in DEFAULT_RATES),
+    }
+    p = Path(path)
+    if not p.is_file():
+        return cfg
+    try:
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            cfg[key.strip()] = val.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def parse_rates(raw):
+    rates = []
+    for token in str(raw).replace(",", " ").split():
+        try:
+            v = int(token)
+        except ValueError:
+            continue
+        if v > 0 and v not in rates:
+            rates.append(v)
+    return rates or list(DEFAULT_RATES)
+
+
+def pick_next_rate(current_hz, rates):
+    if not rates:
+        rates = list(DEFAULT_RATES)
+    try:
+        cur = int(round(float(current_hz)))
+    except (TypeError, ValueError):
+        return rates[0]
+    closest_idx = min(range(len(rates)), key=lambda i: abs(rates[i] - cur))
+    return rates[(closest_idx + 1) % len(rates)]
+
+
+def build_monitor_cmd(name, width, height, target_hz, scale, transform):
+    if width and height:
+        mode = f"{int(width)}x{int(height)}@{int(target_hz)}"
+    else:
+        mode = f"preferred@{int(target_hz)}"
+    return f"keyword monitor {name},{mode},auto,{scale},transform,{transform}"
+
+
+def get_monitor(name):
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        res = subprocess.run(
+            ["hyprctl", "-j", "monitors"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        monitors = json.loads(res.stdout)
+        for mon in monitors:
+            if mon.get("name") == name:
+                return mon
+        for mon in monitors:
+            if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
+                return mon
+    except Exception:
+        return None
+    return None
+
+
+def notify(message):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(["omarchy-notification-send", "TB323FU", message], check=False)
+    elif shutil.which("notify-send"):
+        subprocess.run(["notify-send", "TB323FU", message], check=False)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Cycle TB323FU DSI-1 refresh rate")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--rate", type=int, help="Explicit refresh rate (Hz)")
+    parser.add_argument("--current", type=float, help="Override detected current refresh rate (for testing)")
+    parser.add_argument("--dry-run", action="store_true", help="Print command instead of calling hyprctl")
+    args = parser.parse_args(argv)
+
+    cfg = load_display_config(args.config)
+    rates = parse_rates(cfg.get("AVAILABLE_REFRESH_RATES", ""))
+    name = cfg.get("MONITOR_NAME", "DSI-1")
+    scale = cfg.get("DEFAULT_SCALE", "2")
+    transform = cfg.get("DEFAULT_TRANSFORM", "1")
+    width = height = None
+    current = args.current
+
+    if not args.dry_run:
+        mon = get_monitor(name)
+        if not mon:
+            print("tb323fu-refresh-cycle: internal monitor not found", file=sys.stderr)
+            return 1
+        name = mon.get("name", name)
+        width = mon.get("width")
+        height = mon.get("height")
+        scale = mon.get("scale") or scale
+        transform = mon.get("transform", transform)
+        if current is None:
+            current = mon.get("refreshRate")
+
+    target = args.rate if args.rate else pick_next_rate(current, rates)
+    cmd = build_monitor_cmd(name, width, height, target, scale, transform)
+    if args.dry_run:
+        print(cmd)
+        return 0
+
+    res = subprocess.run(["hyprctl", "--batch", cmd], check=False, timeout=3)
+    if res.returncode == 0:
+        notify(f"刷新率已切换至 {target} Hz")
+    return res.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
