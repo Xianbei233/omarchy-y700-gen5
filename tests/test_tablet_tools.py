@@ -1222,8 +1222,15 @@ class TestOmamobilePorts(unittest.TestCase):
             "/usr/bin/tb323fu-screen-power toggle",
             "/usr/bin/tb323fu-screen-power ensure-lit",
             "/usr/lib/tb323fu-omarchy/tb323fu-rotanim.so",
+            "/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so",
         ):
             self.assertIn(token, lua)
+        self.assertLess(
+            lua.index("/usr/lib/tb323fu-omarchy/hyprgrass.so"),
+            lua.index("/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so"),
+        )
+        self.assertTrue((REPO_ROOT / "tools" / "touch-popup" / "tb323fu-touch-popup.cpp").is_file())
+        self.assertTrue(os.access(REPO_ROOT / "tools" / "build-touch-popup.sh", os.X_OK))
 
 
 class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):

@@ -64,6 +64,7 @@
 - **`tb323fu-back-action`**：左右边缘内滑智能返回（优先收起 OSK → 隐藏已打开的快捷面板/切换器 → 发送 `Escape`）。
 - **`tb323fu-apply-omarchy-touch` + pacman Hook `95-tb323fu-omarchy-touch.hook`**：幂等修补 Omarchy 4.6.2 的 `/etc/pam.d/omarchy-lock-password`、锁屏内嵌双模触屏键盘 `TouchKeypad.qml`（`ABC` 全键盘 + `123`/符号键盘）、Polkit 虚拟键盘兼容、通知横幅滑动关闭与常驻 `✕`、`notifications forget` IPC 及菜单右滑返回。
 - **Chromium 长按右键（默认关闭，按需开启）**：并入 `tb323fu-two-finger-rightclick`，默认 `CHROMIUM_LONGPRESS=0` 以免抢占浏览器原生长按选词/复制手柄；双指轻点右键默认在浏览器内也生效（可通过 `TWO_FINGER_SKIP_CLASSES` 排除）。如需在浏览器内恢复单指原地长按 500 ms 右键，可设置环境变量 `CHROMIUM_LONGPRESS=1`。
+- **纯 `wl_touch` 弹窗/选词路由插件（`tools/touch-popup/tb323fu-touch-popup.cpp` + `tools/build-touch-popup.sh`）**：通过 Hyprland 0.57.2 官方 `Event::bus()->m_events.input.touch.{down,motion,up,cancel}` 信号（在 `hyprgrass.so` **之后**加载），对已聚焦 Wayland 窗口及其弹出层（如 Chrome 触屏选词手柄与「复制」浮条）直接投递纯 `wl_touch` 事件，绕开 `CInputManager::onTouchDown()` 无条件调用 `refocus()` 产生的 `wl_keyboard::leave` / 合成 `wl_pointer` 移动，解决长按选词后无法拖选以及点击复制菜单直接消失的问题；顶层/覆盖层图层、锁屏、X11 窗口、未聚焦窗口及被 grab 拒绝的外部点击均保持 Hyprland 原有行为。
 
 ## 8. 平滑熄屏/亮屏、自动锁屏、双击唤醒与旋转动画
 

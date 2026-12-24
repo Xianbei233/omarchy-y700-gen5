@@ -213,6 +213,18 @@ if hl.plugin and hl.plugin.hyprgrass then
   })
 end
 
+-- Pure wl_touch delivery for focused Wayland windows/popups (loaded AFTER hyprgrass
+-- so edge swipes and 3/4-finger gestures still run first). Prevents Hyprland's
+-- onTouchDown refocus()/pointer synthesis from dismissing Chromium selection handles.
+local touch_popup_so = "/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so"
+local tp_fh = io.open(touch_popup_so, "r")
+if tp_fh then
+  tp_fh:close()
+  if hl.plugin and type(hl.plugin.load) == "function" then
+    hl.plugin.load(touch_popup_so)
+  end
+end
+
 -- Power button & hardware double-tap wake gesture route through tb323fu-screen-power.
 o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-screen-power toggle", { locked = true })
 o.bind("XF86WakeUp", "Wake screen", "/usr/bin/tb323fu-screen-power wake", { locked = true })
