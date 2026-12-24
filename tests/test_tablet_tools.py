@@ -1243,6 +1243,13 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
             bl.mkdir()
             (bl / "max_brightness").write_text("4095\n", encoding="utf-8")
             (bl / "brightness").write_text("1200\n", encoding="utf-8")
+            drm_dpms = Path(tmp) / "drm-dpms"
+            drm_dpms.write_text("On\n", encoding="utf-8")
+            self.assertTrue(self.sp.read_drm_dpms_state(drm_dpms))
+            drm_dpms.write_text("Off\n", encoding="utf-8")
+            self.assertFalse(self.sp.read_drm_dpms_state(drm_dpms))
+            drm_dpms.write_text("On\n", encoding="utf-8")
+
             sys_res = Path(tmp) / "sys-res"
             uptime = Path(tmp) / "uptime"
             uptime.write_text("200.0 400.0\n", encoding="utf-8")
@@ -1250,6 +1257,7 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
                 os.environ,
                 XDG_RUNTIME_DIR=str(rt),
                 TB323FU_BACKLIGHT_DIR=str(bl),
+                TB323FU_DRM_DPMS_FILE=str(drm_dpms),
                 TB323FU_SYS_RESUME_FILE=str(sys_res),
                 TB323FU_UPTIME_FILE=str(uptime),
                 TB323FU_DRY_RUN="1",
@@ -1260,25 +1268,35 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
             self.assertIn("lock-start", out_sleep)
             self.assertIn("fade:1200->0:", out_sleep)
             self.assertIn("dpms:disable", out_sleep)
-            self.assertIn("suspend", out_sleep)
+            self.assertIn("suspend-scheduled:15", out_sleep)
             self.assertTrue((rt / "tb323fu-screen-dark").exists())
+            self.assertTrue((rt / "tb323fu-suspend-timer.pid").exists())
             self.assertEqual((rt / "tb323fu-saved-brightness").read_text(encoding="utf-8").strip(), "1200")
 
-            # Immediately toggling after sleep hits monotonic debounce.
-            out_deb = subprocess.check_output([script, "toggle"], env=env, text=True)
-            self.assertIn("debounced", out_deb)
-
-            # Immediately calling lock-wake after sleep is suppressed, while explicit wake succeeds.
+            # Immediately calling lock-wake after sleep is suppressed and keeps suspend timer intact.
             env_wake = dict(env, TB323FU_DRY_DPMS="false")
             (bl / "brightness").write_text("0\n", encoding="utf-8")
             out_lw = subprocess.check_output([script, "lock-wake"], env=env_wake, text=True)
             self.assertIn("ignored-lock-wake", out_lw)
             self.assertTrue((rt / "tb323fu-screen-dark").exists())
+            self.assertTrue((rt / "tb323fu-suspend-timer.pid").exists())
 
-            # Wake after resume fades back up from 0 after locking and enabling DPMS.
+            # sleep-now cancels grace timer and suspends immediately.
+            out_now = subprocess.check_output([script, "sleep-now"], env=env_wake, text=True)
+            self.assertIn("suspend-cancelled:999999", out_now)
+            self.assertIn("suspend", out_now)
+
+            # Immediately toggling after sleep-now hits monotonic debounce.
+            out_deb = subprocess.check_output([script, "toggle"], env=env, text=True)
+            self.assertIn("debounced", out_deb)
+
+            # Wake after resume cancels pending suspend timer and fades back up from 0.
+            (rt / "tb323fu-suspend-timer.pid").write_text("888888\n", encoding="utf-8")
             out_wake = subprocess.check_output([script, "after-resume"], env=env_wake, text=True)
-            self.assertIn("lock brightness:0 dpms:enable brightness:1200 fade:0->1200:", out_wake)
+            self.assertIn("suspend-cancelled:888888", out_wake)
+            self.assertIn("brightness:0 dpms:enable lock brightness:1200 fade:0->1200:", out_wake)
             self.assertFalse((rt / "tb323fu-screen-dark").exists())
+            self.assertFalse((rt / "tb323fu-suspend-timer.pid").exists())
 
             # Calling wake while already lit does not flash.
             (bl / "brightness").write_text("1200\n", encoding="utf-8")
@@ -1291,47 +1309,59 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
             self.assertIn("brightness:1200", out_ensure)
 
     def test_doubletap_detector_sequences(self):
-        def tap(det, t_down, dur, x, y, tid):
+        def down(det, t_down, x, y, tid):
             self.assertFalse(det.feed(t_down, 3, 57, tid))
             self.assertFalse(det.feed(t_down, 3, 53, x))
             self.assertFalse(det.feed(t_down, 3, 54, y))
-            self.assertFalse(det.feed(t_down, 0, 0, 0))
-            self.assertFalse(det.feed(t_down + dur, 3, 57, -1))
-            return det.feed(t_down + dur, 0, 0, 0)
+            return det.feed(t_down, 0, 0, 0)
 
+        def up(det, t_up):
+            self.assertFalse(det.feed(t_up, 3, 57, -1))
+            return det.feed(t_up, 0, 0, 0)
+
+        def tap(det, t_down, dur, x, y, tid):
+            if down(det, t_down, x, y, tid):
+                return True
+            return up(det, t_down + dur)
+
+        # Fires immediately on 2nd tap finger-DOWN, and cooldown suppresses immediate 3rd tap.
         det = self.dt.DoubleTapDetector(span_x=10000)
-        self.assertFalse(tap(det, 1.00, 0.08, 4000, 5000, 1))
-        self.assertTrue(tap(det, 1.25, 0.08, 4100, 5050, 2))
+        self.assertFalse(down(det, 1.00, 4000, 5000, 1))
+        self.assertFalse(up(det, 1.08))
+        self.assertTrue(down(det, 1.25, 4100, 5050, 2))
+        self.assertFalse(up(det, 1.33))
+        self.assertFalse(tap(det, 1.45, 0.08, 4100, 5050, 3))
+        self.assertFalse(tap(det, 1.65, 0.08, 4100, 5050, 4))
 
         # Gap too large -> does not fire.
         det.reset()
-        self.assertFalse(tap(det, 2.00, 0.08, 4000, 5000, 3))
-        self.assertFalse(tap(det, 2.60, 0.08, 4000, 5000, 4))
+        self.assertFalse(tap(det, 2.00, 0.08, 4000, 5000, 5))
+        self.assertFalse(tap(det, 2.60, 0.08, 4000, 5000, 6))
 
         # Distance too large -> does not fire.
         det.reset()
-        self.assertFalse(tap(det, 3.00, 0.08, 1000, 5000, 5))
-        self.assertFalse(tap(det, 3.20, 0.08, 5000, 5000, 6))
+        self.assertFalse(tap(det, 3.00, 0.08, 1000, 5000, 7))
+        self.assertFalse(tap(det, 3.20, 0.08, 5000, 5000, 8))
 
         # Long hold -> does not fire.
         det.reset()
-        self.assertFalse(tap(det, 4.00, 0.45, 4000, 5000, 7))
-        self.assertFalse(tap(det, 4.55, 0.08, 4000, 5000, 8))
+        self.assertFalse(tap(det, 4.00, 0.45, 4000, 5000, 9))
+        self.assertFalse(tap(det, 4.55, 0.08, 4000, 5000, 10))
 
         # Two-finger touch cancels.
         det.reset()
-        det.feed(5.00, 3, 57, 9)
+        det.feed(5.00, 3, 57, 11)
         det.feed(5.00, 3, 53, 4000)
         det.feed(5.00, 3, 54, 5000)
         det.feed(5.00, 0, 0, 0)
         det.feed(5.04, 3, 47, 1)
-        det.feed(5.04, 3, 57, 10)
+        det.feed(5.04, 3, 57, 12)
         det.feed(5.04, 0, 0, 0)
         det.feed(5.10, 3, 57, -1)
         det.feed(5.10, 3, 47, 0)
         det.feed(5.10, 3, 57, -1)
         self.assertFalse(det.feed(5.10, 0, 0, 0))
-        self.assertFalse(tap(det, 5.25, 0.08, 4000, 5000, 11))
+        self.assertFalse(tap(det, 5.25, 0.08, 4000, 5000, 13))
 
     def test_patched_battery_status_qcom_battmgr_mock(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -67,12 +67,12 @@
 
 ## 8. 平滑熄屏/亮屏、自动锁屏、双击唤醒与旋转动画
 
-- **统一屏幕电源与 gamma 渐变（`/usr/bin/tb323fu-screen-power`）**：通过 `flock` 串行化 `sleep` / `blank` / `wake` / `after-resume` / `before-sleep` / `toggle` / `ensure-lit`，配合 `/usr/lib/udev/rules.d/71-tb323fu-backlight.rules` 授予 `video` 组直接读写 `aw99706-backlight` 的权限。
-  - 熄屏先触发 `omarchy-shell lock lock`，用 `(1 - t)^2.2` gamma 曲线在 `220 ms` 内平滑压暗至 `0`（不覆盖非零亮度缓存），确认锁屏进入 `secure: true` 后再执行一次 DPMS 禁用并按需挂起到 `s2idle`。
-  - 亮屏先确认锁屏（防止闪现桌面）、强制将背光归 `0` 后再单次启用 DPMS，静置 `90 ms` 等待首帧提交，再以 `(1 - (1 - t)^2.0)^1.8` 在 `260 ms` 内渐亮至保存亮度（最低保底 `max(120, 3%)`）。
+- **统一屏幕电源与 gamma 渐变（`/usr/bin/tb323fu-screen-power`）**：通过 `flock` 串行化 `sleep` / `sleep-now` / `blank` / `wake` / `lock-wake` / `after-resume` / `before-sleep` / `toggle` / `ensure-lit`，直接读取 `/sys/class/drm/card1-DSI-1/dpms`（`~0.1 ms`），并配合 `/usr/lib/udev/rules.d/71-tb323fu-backlight.rules` 授予 `video` 组直接读写 `aw99706-backlight` 的权限。
+  - 熄屏先异步发起 `omarchy-shell lock lock` 并立即以 `(1 - t)^2.2` gamma 曲线在 `150 ms` 内平滑压暗至 `0`（不覆盖非零亮度缓存），确认锁屏进入 `secure: true` 后再执行一次 DPMS 禁用；双击/电源键熄屏默认先保持 DPMS-off `15 s` 缓冲窗口（`TB323FU_SUSPEND_DELAY_S`）再挂起到 `s2idle`，期间双击可在 `~200–300 ms` 内无延迟秒亮（`sleep-now` 可立即挂起）。
+  - 亮屏先取消挂起定时器、保持背光为 `0` 并立即启用 DPMS，并行核验锁屏（防止闪现桌面），静置 `45 ms` 等待首帧提交后以 `(1 - (1 - t)^2.0)^1.8` 在 `180 ms` 内渐亮至保存亮度（最低保底 `max(120, 3%)`）。
   - `hypr-tablet.lua` 关闭 `misc.mouse_move_enables_dpms`、`misc.key_press_enables_dpms` 与 `fadeDpms`，消除双写 DPMS 导致的闪烁。
 - **双击熄屏与双击亮屏**：
-  - 双击亮屏：深度 `s2idle` 由 `NVTCapacitiveWakeGesture`（`KEY_WAKEUP` -> `XF86WakeUp`）硬件唤醒；仅 DPMS 关屏未挂起时由被动读取 `NVTCapacitiveTouchScreen`（无 `EVIOCGRAB`）的 `tb323fu-doubletap.service` 识别双击并唤醒。
-  - 双击熄屏：通过 `tb323fu-apply-omarchy-touch` 修补桌面 `Background.qml`、状态栏空白处 `Bar.qml` 及锁屏背景 `LockView.qml`，统一调用 `tb323fu-screen-power sleep`。
-- **原生 120 FPS 旋转动画插件（`tools/rotanim/tb323fu-rotanim.cpp` + `tools/build-rotanim.sh`）**：通过 `dlsym` 动态挂钩 Hyprland 0.57.2 的 `IHyprRenderer::renderMonitor` 与 `CHyprOpenGLImpl::end`，在旋转前保留半分辨率帧快照，按 Android `ScreenRotationAnimation` 曲线（`283 ms` / `383 ms` `(0.2, 0, 0, 1)` 旋转 + `116 ms` `(0.57, 0, 0.71, 0.43)` 淡出）在 OpenGL ES 3.0 中平滑过渡；同时修补 `BackgroundMedia.qml` 保留 `heldDecodeSize` 与 `retainWhileLoading: true` 防止壁纸闪黑。
+  - 双击亮屏：深度 `s2idle` 由 `NVTCapacitiveWakeGesture`（`KEY_WAKEUP` -> `XF86WakeUp`）硬件唤醒；仅 DPMS 关屏（含 `15 s` 缓冲窗）时由被动监听 `NVTCapacitiveTouchScreen`（无 `EVIOCGRAB`）的 `tb323fu-doubletap.service` 在第二下**落指瞬间**直接以 `user`/`group`/`extra_groups` 启动 `tb323fu-screen-power wake`（零 `runuser` PAM 开销）。
+  - 双击熄屏：通过 `tb323fu-apply-omarchy-touch` 修补桌面 `Background.qml`、状态栏空白处 `Bar.qml` 及锁屏背景 `LockView.qml`，使用面向触控的 `onPressed` 双击判定（`<= 380 ms` 间隔、`<= 56 px` 逻辑漂移，第二下落指即触发 `tb323fu-screen-power sleep`），并把锁屏空闲熄屏时间调整为 `12 s`。
+- **原生 120 FPS 旋转动画插件（`tools/rotanim/tb323fu-rotanim.cpp` + `tools/build-rotanim.sh`）**：通过 Hyprland 0.57.2 的 `Event::bus()->m_events.render.{pre,stage}` 在 `RENDER_LAST_MOMENT` 入队自定义 `CRotAnimPassElement`（`EK_CUSTOM`、`undiscardable`、`disableSimplification`），确保在 `CRenderPass::render()` **末尾**覆盖所有窗口与图层绘制；旋转前保留全分辨率 `mainFB` 快照，按背景/状态栏重排就绪情况智能保持 `110–360 ms`，再按 Android 曲线（`283 ms` / `383 ms` `(0.2, 0, 0, 1)` 旋转 + `130 ms` `(0.57, 0, 0.71, 0.43)` 淡出）完成交叉渐变；同时修补 `BackgroundMedia.qml` 保留 `heldDecodeSize` 与 `retainWhileLoading: true` 防止壁纸闪黑。
 - **官方电池插件修复（`omarchy-battery-status` 幂等补丁）**：针对 `qcom-battmgr-bat` 的 `power_now=0`、空 `charge_full`/`charge_full_design` 问题，改用 `current_now * voltage_now` 实时功率，按 `charge_counter / percentage` 与标称电压（`voltage_max >= 4.45V` 取 `3.89V`）推算 `Wh` 容量及剩余时间，支持 `USB`/`Wireless` 充电器在线检测（跳过 `scope=Device`），并回退读取 `state_of_health` 作为健康度。

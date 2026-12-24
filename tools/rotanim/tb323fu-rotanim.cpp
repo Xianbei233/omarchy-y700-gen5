@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Native 120 FPS hold-last-frame rotation animation plugin for TB323FU on Hyprland 0.57.2.
 //
-// Uses Hyprland's official Event::bus()->m_events.render.{pre,stage} signals
-// (RENDER_LAST_MOMENT + RENDER_POST) — zero binary trampolines or private symbol hooks —
-// to crossfade smoothly from the previous frame with Android-style cubic-bezier easing.
+// Enqueues a custom EK_CUSTOM pass element at RENDER_LAST_MOMENT so it executes at the
+// END of CRenderPass::render() on top of every window and layer surface (avoiding
+// pre-pass overwrites), crossfading smoothly from a full-res snapshot with Android curves.
 
 #ifndef WLR_USE_UNSTABLE
 #define WLR_USE_UNSTABLE
@@ -15,14 +15,20 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Context.hpp>
+#include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/pass/Pass.hpp>
+#include <hyprland/src/render/pass/PassElement.hpp>
 
 namespace {
 
@@ -54,7 +60,7 @@ float evalCubicBezier(float x, float x1, float y1, float x2, float y2) {
 
 // Android ScreenRotationAnimation curves:
 //   turn: fast-out-slow-in (0.2, 0.0, 0.0, 1.0), 283ms (90 deg) / 383ms (180 deg)
-//   fade: accelerate out (0.57, 0.0, 0.71, 0.43), 116ms
+//   fade: accelerate out (0.57, 0.0, 0.71, 0.43), 130ms
 float easeTurn(float p) { return evalCubicBezier(p, 0.2f, 0.0f, 0.0f, 1.0f); }
 float easeFadeOut(float p) { return evalCubicBezier(p, 0.57f, 0.0f, 0.71f, 0.43f); }
 
@@ -176,9 +182,17 @@ struct AnimState {
 
     bool animating = false;
     Clock::time_point animStart{};
-    int holdMs = 85;
+    bool holdDone = false;
+    float turnStartMs = 0.0f;
+    float lastHoldMs = 0.0f;
+    int minHoldMs = 110;
+    int maxHoldMs = 360;
     int turnMs = 283;
-    int fadeMs = 116;
+    int fadeMs = 130;
+    int animFrames = 0;
+    bool lastSwapped = false;
+    int newFbW = 0;
+    int newFbH = 0;
     wl_output_transform fromTransform = WL_OUTPUT_TRANSFORM_NORMAL;
     wl_output_transform toTransform = WL_OUTPUT_TRANSFORM_NORMAL;
     float deltaRad = 0.0f;
@@ -186,10 +200,45 @@ struct AnimState {
 
 AnimState g_state;
 
+void writeStateFile(const char* phase) {
+    std::ofstream out("/tmp/tb323fu-rotanim.state", std::ios::trunc);
+    if (!out) return;
+    out << "phase=" << phase << '\n'
+        << "fromT=" << static_cast<int>(g_state.fromTransform) << '\n'
+        << "toT=" << static_cast<int>(g_state.toTransform) << '\n'
+        << "oldFb=" << g_state.lastFbW << 'x' << g_state.lastFbH << '\n'
+        << "newFb=" << g_state.newFbW << 'x' << g_state.newFbH << '\n'
+        << "holdMs=" << static_cast<int>(std::round(g_state.lastHoldMs)) << '\n'
+        << "animFrames=" << g_state.animFrames << '\n'
+        << "swapped=" << (g_state.lastSwapped ? 1 : 0) << '\n';
+}
+
 bool isInternalMonitor(const PHLMONITOR& mon) {
     if (!mon) return false;
     if (!g_state.monitorName.empty()) return mon->m_name == g_state.monitorName;
     return mon->m_name.starts_with("DSI-") || mon->m_name.starts_with("eDP-");
+}
+
+bool layersReadyForOrientation(const PHLMONITOR& mon) {
+    if (!mon) return true;
+    const double mw = mon->m_size.x;
+    const double mh = mon->m_size.y;
+    if (mw <= 0.0 || mh <= 0.0 || std::abs(mw - mh) < 2.0) return true;
+    const bool monLandscape = (mw > mh);
+    for (size_t layerIdx : {size_t{0}, size_t{2}}) {
+        for (const auto& lsRef : mon->m_layerSurfaceLayers[layerIdx]) {
+            const auto ls = lsRef.lock();
+            if (!ls || !ls->mapped()) continue;
+            const double lw = ls->m_geometry.w;
+            const double lh = ls->m_geometry.h;
+            if (lw <= 0.0 || lh <= 0.0 || std::abs(lw - lh) < 2.0) continue;
+            if (lw > mw * 0.5 || lh > mh * 0.5) {
+                const bool lsLandscape = (lw > lh);
+                if (lsLandscape != monLandscape) return false;
+            }
+        }
+    }
+    return true;
 }
 
 GLuint compileShader(GLenum type, const char* src) {
@@ -312,6 +361,9 @@ int rotationStepDiff(wl_output_transform fromT, wl_output_transform toT) {
     return (b - a) & 3;
 }
 
+// OpenGL NDC with top-origin FBO (top bar at NDC y=-1):
+//   step 1 (0 -> 1, portrait to left-up)  -> +pi/2
+//   step 3 (1 -> 0, left-up to portrait)  -> -pi/2 (places old top bar on LEFT edge)
 float stepToDeltaRad(int step) {
     constexpr float kHalfPi = 1.5707963267948966f;
     if (step == 1) return kHalfPi;
@@ -321,13 +373,155 @@ float stepToDeltaRad(int step) {
 }
 
 void blitToSnapshot(GLint srcFbo, int fbW, int fbH, SnapshotTex& dst) {
-    const int capW = std::max(1, fbW / 2);
-    const int capH = std::max(1, fbH / 2);
-    if (!dst.ensure(capW, capH)) return;
+    if (!dst.ensure(fbW, fbH)) return;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(srcFbo));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
-    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, capW, capH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 }
+
+class CRotAnimPassElement final : public IPassElement {
+  public:
+    explicit CRotAnimPassElement(PHLMONITOR monitor) : m_monitor(monitor) {}
+
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    const char* passName() override { return "CRotAnimPassElement"; }
+    ePassElementType type() override { return EK_CUSTOM; }
+    bool undiscardable(Render::CRenderContext&) override { return true; }
+    bool disableSimplification(Render::CRenderContext&) override { return true; }
+    bool requiresFullDamage(Render::CRenderContext&) override { return g_state.animating; }
+
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        const auto mon = m_monitor.lock();
+        if (!mon || !isInternalMonitor(mon) || ctx.m_renderingSnapshot || ctx.m_renderingCapture || ctx.m_gl.fakeFrame) {
+            return {};
+        }
+
+        GLStateBackup backup;
+        backup.save();
+
+        if (ctx.m_data.mainFB) {
+            ctx.m_data.mainFB->bind();
+        }
+        GLint targetFbo = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &targetFbo);
+
+        const int fbW = ctx.m_data.mainFB && ctx.m_data.mainFB->m_size.x > 0
+            ? static_cast<int>(ctx.m_data.mainFB->m_size.x)
+            : backup.viewport[2];
+        const int fbH = ctx.m_data.mainFB && ctx.m_data.mainFB->m_size.y > 0
+            ? static_cast<int>(ctx.m_data.mainFB->m_size.y)
+            : backup.viewport[3];
+
+        if (fbW < 64 || fbH < 64 || !ensureGLResources()) {
+            backup.restore();
+            return {};
+        }
+
+        const auto now = Clock::now();
+        if (!g_state.animating) {
+            const auto sinceMs = g_state.hasSnap
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(now - g_state.lastCapture).count()
+                : 10000;
+            if (!g_state.hasSnap || sinceMs >= 60 || g_state.lastFbW != fbW || g_state.lastFbH != fbH) {
+                blitToSnapshot(targetFbo, fbW, fbH, g_state.oldSnap);
+                g_state.hasSnap = (g_state.oldSnap.w > 0 && g_state.oldSnap.h > 0);
+                g_state.lastFbW = fbW;
+                g_state.lastFbH = fbH;
+                g_state.lastTransform = mon->m_transform;
+                g_state.lastCapture = now;
+            }
+            backup.restore();
+            return {};
+        }
+
+        const float elapsedMs = static_cast<float>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - g_state.animStart).count()) / 1000.0f;
+
+        if (!g_state.holdDone) {
+            const bool ready = (elapsedMs >= static_cast<float>(g_state.minHoldMs) && layersReadyForOrientation(mon));
+            if (ready || elapsedMs >= static_cast<float>(g_state.maxHoldMs)) {
+                g_state.holdDone = true;
+                g_state.turnStartMs = elapsedMs;
+                g_state.lastHoldMs = elapsedMs;
+            }
+        }
+
+        g_state.newFbW = fbW;
+        g_state.newFbH = fbH;
+        const bool swapped = ((g_state.lastFbW > g_state.lastFbH) != (fbW > fbH));
+        g_state.lastSwapped = swapped;
+
+        if (!g_state.hasSnap || (g_state.holdDone && (elapsedMs - g_state.turnStartMs) >= static_cast<float>(g_state.turnMs))) {
+            g_state.animating = false;
+            g_state.animFrames += 1;
+            writeStateFile("done");
+            blitToSnapshot(targetFbo, fbW, fbH, g_state.oldSnap);
+            g_state.hasSnap = (g_state.oldSnap.w > 0 && g_state.oldSnap.h > 0);
+            g_state.lastFbW = fbW;
+            g_state.lastFbH = fbH;
+            g_state.lastCapture = now;
+            backup.restore();
+            return {};
+        }
+
+        g_state.animFrames += 1;
+        blitToSnapshot(targetFbo, fbW, fbH, g_state.newSnap);
+
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(targetFbo));
+        glViewport(0, 0, fbW, fbH);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glUseProgram(g_state.prog);
+        glBindVertexArray(g_state.vao);
+
+        const float fFbW = static_cast<float>(fbW);
+        const float fFbH = static_cast<float>(fbH);
+        const float oldW = static_cast<float>(g_state.oldSnap.w);
+        const float oldH = static_cast<float>(g_state.oldSnap.h);
+        const float newW = static_cast<float>(g_state.newSnap.w);
+        const float newH = static_cast<float>(g_state.newSnap.h);
+        const float oldStartAngle = swapped ? g_state.deltaRad : 0.0f;
+
+        if (!g_state.holdDone) {
+            glDisable(GL_BLEND);
+            drawSnapshotQuad(g_state.oldSnap.tex, oldW, oldH, fFbW, fFbH, oldStartAngle, 1.0f, 1.0f);
+        } else {
+            const float turnElapsed = elapsedMs - g_state.turnStartMs;
+            const float t = std::clamp(turnElapsed / static_cast<float>(g_state.turnMs), 0.0f, 1.0f);
+            const float e = easeTurn(t);
+            const float ft = std::clamp(turnElapsed / static_cast<float>(g_state.fadeMs), 0.0f, 1.0f);
+            const float oldAlpha = 1.0f - easeFadeOut(ft);
+
+            const float newAngle = -g_state.deltaRad * (1.0f - e);
+            const float oldAngle = oldStartAngle + g_state.deltaRad * e;
+            const float newScale = 0.86f + 0.14f * e;
+            const float oldScale = 1.0f + 0.08f * e;
+
+            glDisable(GL_BLEND);
+            if (g_state.newSnap.tex != 0) {
+                drawSnapshotQuad(g_state.newSnap.tex, newW, newH, fFbW, fFbH, newAngle, newScale, 1.0f);
+            }
+            if (oldAlpha > 0.004f) {
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                drawSnapshotQuad(g_state.oldSnap.tex, oldW, oldH, fFbW, fFbH, oldAngle, oldScale, oldAlpha);
+            }
+        }
+
+        backup.restore();
+        return {};
+    }
+
+  private:
+    PHLMONITORREF m_monitor;
+};
 
 void onRenderPre(PHLMONITOR mon) {
     if (!isInternalMonitor(mon)) return;
@@ -343,16 +537,27 @@ void onRenderPre(PHLMONITOR mon) {
             g_state.toTransform = mon->m_transform;
             g_state.deltaRad = stepToDeltaRad(step);
             g_state.animStart = now;
-            g_state.holdMs = 85;
+            g_state.holdDone = false;
+            g_state.turnStartMs = 0.0f;
+            g_state.lastHoldMs = 0.0f;
+            g_state.minHoldMs = 110;
+            g_state.maxHoldMs = 360;
             g_state.turnMs = (step == 2) ? 383 : 283;
-            g_state.fadeMs = 116;
+            g_state.fadeMs = 130;
+            g_state.animFrames = 0;
+            g_state.newFbW = 0;
+            g_state.newFbH = 0;
+            g_state.lastSwapped = false;
             g_state.animating = true;
+            mon->m_solitaryClient.reset();
             mon->m_forceFullFrames = std::max(mon->m_forceFullFrames, 2);
+            writeStateFile("start");
         }
         g_state.lastTransform = mon->m_transform;
     }
 
     if (g_state.animating) {
+        mon->m_solitaryClient.reset();
         mon->m_forceFullFrames = std::max(mon->m_forceFullFrames, 2);
     }
 }
@@ -368,104 +573,9 @@ void onRenderStage(const Event::SRenderStageEvent& ev) {
         return;
     }
 
-    if (ev.stage != RENDER_LAST_MOMENT || !ev.context.has_value()) return;
-    auto& ctx = ev.context->get();
-    if (ctx.m_renderingSnapshot || ctx.m_renderingCapture || ctx.m_gl.fakeFrame) return;
-
-    GLStateBackup backup;
-    backup.save();
-
-    const int fbW = backup.viewport[2];
-    const int fbH = backup.viewport[3];
-    if (fbW < 64 || fbH < 64 || !ensureGLResources()) {
-        backup.restore();
-        return;
+    if (ev.stage == RENDER_LAST_MOMENT && ev.context.has_value()) {
+        Render::IHyprRenderer::addPassElement(ev.context->get(), makeUnique<CRotAnimPassElement>(ev.monitor));
     }
-
-    const auto now = Clock::now();
-    if (!g_state.animating) {
-        const auto sinceMs = g_state.hasSnap
-            ? std::chrono::duration_cast<std::chrono::milliseconds>(now - g_state.lastCapture).count()
-            : 10000;
-        if (!g_state.hasSnap || sinceMs >= 50 || g_state.lastFbW != fbW || g_state.lastFbH != fbH) {
-            blitToSnapshot(backup.drawFbo, fbW, fbH, g_state.oldSnap);
-            g_state.hasSnap = (g_state.oldSnap.w > 0 && g_state.oldSnap.h > 0);
-            g_state.lastFbW = fbW;
-            g_state.lastFbH = fbH;
-            g_state.lastTransform = ev.monitor->m_transform;
-            g_state.lastCapture = now;
-        }
-        backup.restore();
-        return;
-    }
-
-    const float elapsedMs = static_cast<float>(
-        std::chrono::duration_cast<std::chrono::microseconds>(now - g_state.animStart).count()) / 1000.0f;
-    const float totalMs = static_cast<float>(g_state.holdMs + g_state.turnMs);
-
-    if (!g_state.hasSnap || elapsedMs >= totalMs) {
-        g_state.animating = false;
-        blitToSnapshot(backup.drawFbo, fbW, fbH, g_state.oldSnap);
-        g_state.hasSnap = (g_state.oldSnap.w > 0 && g_state.oldSnap.h > 0);
-        g_state.lastFbW = fbW;
-        g_state.lastFbH = fbH;
-        g_state.lastCapture = now;
-        backup.restore();
-        return;
-    }
-
-    const bool swapped = ((g_state.lastFbW > g_state.lastFbH) != (fbW > fbH));
-    blitToSnapshot(backup.drawFbo, fbW, fbH, g_state.newSnap);
-
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(backup.drawFbo));
-    glViewport(backup.viewport[0], backup.viewport[1], fbW, fbH);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    glUseProgram(g_state.prog);
-    glBindVertexArray(g_state.vao);
-
-    const float fFbW = static_cast<float>(fbW);
-    const float fFbH = static_cast<float>(fbH);
-    const float oldW = static_cast<float>(g_state.oldSnap.w * 2);
-    const float oldH = static_cast<float>(g_state.oldSnap.h * 2);
-    const float newW = static_cast<float>(g_state.newSnap.w * 2);
-    const float newH = static_cast<float>(g_state.newSnap.h * 2);
-
-    const float oldStartAngle = swapped ? g_state.deltaRad : 0.0f;
-
-    if (elapsedMs < static_cast<float>(g_state.holdMs)) {
-        glDisable(GL_BLEND);
-        drawSnapshotQuad(g_state.oldSnap.tex, oldW, oldH, fFbW, fFbH, oldStartAngle, 1.0f, 1.0f);
-    } else {
-        const float t = std::clamp((elapsedMs - static_cast<float>(g_state.holdMs)) / static_cast<float>(g_state.turnMs), 0.0f, 1.0f);
-        const float e = easeTurn(t);
-        const float ft = std::clamp((elapsedMs - static_cast<float>(g_state.holdMs)) / static_cast<float>(g_state.fadeMs), 0.0f, 1.0f);
-        const float oldAlpha = 1.0f - easeFadeOut(ft);
-
-        const float minScale = swapped ? 1.0f : std::min(fFbW / std::max(fFbH, 1.0f), fFbH / std::max(fFbW, 1.0f));
-        const float newAngle = -g_state.deltaRad * (1.0f - e);
-        const float oldAngle = oldStartAngle + g_state.deltaRad * e;
-        const float newScale = swapped ? 1.0f : (minScale + (1.0f - minScale) * e);
-        const float oldScale = swapped ? 1.0f : (1.0f + (minScale - 1.0f) * e);
-
-        glDisable(GL_BLEND);
-        if (g_state.newSnap.tex != 0) {
-            drawSnapshotQuad(g_state.newSnap.tex, newW, newH, fFbW, fFbH, newAngle, newScale, 1.0f);
-        }
-        if (oldAlpha > 0.004f) {
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-            drawSnapshotQuad(g_state.oldSnap.tex, oldW, oldH, fFbW, fFbH, oldAngle, oldScale, oldAlpha);
-        }
-    }
-
-    backup.restore();
 }
 
 } // namespace
@@ -478,7 +588,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_handle = handle;
     g_preListener = Event::bus()->m_events.render.pre.listen(onRenderPre);
     g_stageListener = Event::bus()->m_events.render.stage.listen(onRenderStage);
-    return {"tb323fu-rotanim", "TB323FU 120 FPS hold-last-frame rotation animation", "omarchy-y700-gen5", "0.2.0"};
+    return {"tb323fu-rotanim", "TB323FU 120 FPS hold-last-frame rotation animation", "omarchy-y700-gen5", "0.3.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
