@@ -10,6 +10,11 @@ upstream anchor changes):
   4. /usr/share/omarchy/shell/plugins/notifications/Toast.qml
   5. /usr/share/omarchy/shell/plugins/notifications/Service.qml
   6. /usr/share/omarchy/shell/plugins/menu/Menu.qml
+  7. /usr/bin/omarchy-battery-status (qcom-battmgr power/energy/SOH/USB-AC)
+  8. /usr/share/omarchy/shell/plugins/background/Background.qml (double-tap sleep)
+  9. /usr/share/omarchy/shell/plugins/bar/Bar.qml (double-tap empty bar sleep)
+ 10. /usr/share/omarchy/shell/plugins/lock/Service.qml (smooth screen power & 12s idle)
+ 11. /usr/share/omarchy/shell/Ui/BackgroundMedia.qml (hold wallpaper across rotation)
 
 Flags:
   --root <dir>   Target root prefix (default: /)
@@ -43,6 +48,22 @@ FILE_PATCHES = [
     (
         "usr/share/omarchy/shell/plugins/lock/LockView.qml",
         [
+            (
+                "lock-import-qs",
+                "import QtQuick\n"
+                "import QtQuick.Effects\n",
+                "import Quickshell // tb323fu-touch-patch\n"
+                "import QtQuick\n"
+                "import QtQuick.Effects\n",
+            ),
+            (
+                "lock-doubletap-sleep",
+                "      onClicked: { root.wakeRequested(); root.forcePasswordFocus() }\n"
+                "      onPositionChanged: root.wakeRequested()\n",
+                "      onClicked: { root.wakeRequested(); root.forcePasswordFocus() }\n"
+                "      onDoubleClicked: function(mouse) { Quickshell.execDetached([\"/usr/bin/tb323fu-screen-power\", \"sleep\"]); mouse.accepted = true } // tb323fu-touch-patch\n"
+                "      onPositionChanged: root.wakeRequested()\n",
+            ),
             (
                 "lock-offset",
                 "    BorderSurface {\n"
@@ -252,6 +273,196 @@ FILE_PATCHES = [
                 "          }\n"
                 "        }\n"
                 "      }\n",
+            ),
+        ],
+    ),
+    (
+        "usr/bin/omarchy-battery-status",
+        [
+            (
+                "battery-power-and-energy",
+                "if microwatts=$(read_sysfs_number \"$battery_path/power_now\"); then\n"
+                "  power_rate_raw=$(awk -v microwatts=\"$microwatts\" 'BEGIN { print microwatts / 1000000 }')\n"
+                "elif microamps=$(read_sysfs_number \"$battery_path/current_now\") && microvolts=$(read_sysfs_number \"$battery_path/voltage_now\"); then\n"
+                "  power_rate_raw=$(awk -v microamps=\"$microamps\" -v microvolts=\"$microvolts\" 'BEGIN { print microamps * microvolts / 1000000000000 }')\n"
+                "fi\n",
+                "# tb323fu-touch-patch: qcom-battmgr power/energy fallback\n"
+                "if microwatts=$(read_sysfs_number \"$battery_path/power_now\") && (( microwatts != 0 )); then\n"
+                "  power_rate_raw=$(awk -v microwatts=\"$microwatts\" 'BEGIN { print microwatts / 1000000 }')\n"
+                "elif microamps=$(read_sysfs_number \"$battery_path/current_now\") && microvolts=$(read_sysfs_number \"$battery_path/voltage_now\"); then\n"
+                "  power_rate_raw=$(awk -v microamps=\"$microamps\" -v microvolts=\"$microvolts\" 'BEGIN { print microamps * microvolts / 1000000000000 }')\n"
+                "fi\n"
+                "if awk -v ef=\"${energy_full:-0}\" 'BEGIN { exit !(ef + 0 <= 0) }'; then\n"
+                "  vmax=$(read_sysfs_number \"$battery_path/voltage_max\" || echo 0)\n"
+                "  vnom=$(awk -v vmax=\"$vmax\" 'BEGIN { if (vmax >= 4450000) print 3.89; else if (vmax >= 4300000) print 3.85; else print 3.70 }')\n"
+                "  c_full=$(read_sysfs_number \"$battery_path/charge_full\" || true)\n"
+                "  c_now=$(read_sysfs_number \"$battery_path/charge_counter\" || true)\n"
+                "  if [[ -z $c_full || $c_full -le 0 ]] && [[ -n $c_now && $c_now -gt 0 ]] && (( ${percentage:-0} > 0 )); then\n"
+                "    c_full=$(awk -v c=\"$c_now\" -v p=\"$percentage\" 'BEGIN { printf \"%d\", (c * 100) / p }')\n"
+                "  fi\n"
+                "  if [[ -n $c_full && $c_full -gt 0 ]]; then\n"
+                "    energy_full=$(awk -v cf=\"$c_full\" -v vn=\"$vnom\" 'BEGIN { printf \"%.2f\", (cf / 1000000) * vn }')\n"
+                "    capacity=$(awk -v ef=\"$energy_full\" 'BEGIN { printf \"%d\", int(ef + 0.5) }')\n"
+                "    if [[ -n $c_now && $c_now -gt 0 ]]; then\n"
+                "      energy=$(awk -v cn=\"$c_now\" -v vn=\"$vnom\" 'BEGIN { printf \"%.2f\", (cn / 1000000) * vn }')\n"
+                "    elif (( ${percentage:-0} > 0 )); then\n"
+                "      energy=$(awk -v ef=\"$energy_full\" -v p=\"$percentage\" 'BEGIN { printf \"%.2f\", ef * p / 100 }')\n"
+                "    fi\n"
+                "  fi\n"
+                "fi\n"
+                "if [[ -z $upower_hours ]]; then\n"
+                "  t_sec=$(read_sysfs_number \"$battery_path/time_to_empty_avg\" || true)\n"
+                "  if [[ $state == \"charging\" ]]; then\n"
+                "    t_sec=$(read_sysfs_number \"$battery_path/time_to_full_avg\" || true)\n"
+                "  fi\n"
+                "  if [[ -n $t_sec && $t_sec -gt 0 ]]; then\n"
+                "    upower_hours=$(awk -v s=\"$t_sec\" 'BEGIN { print s / 3600 }')\n"
+                "  fi\n"
+                "fi\n",
+            ),
+            (
+                "battery-ac-online",
+                "ac_online=false\n"
+                "for supply in \"$power_supply_path\"/*; do\n"
+                "  [[ -r $supply/type ]] || continue\n"
+                "  [[ $(<\"$supply/type\") == \"Mains\" ]] || continue\n"
+                "  [[ -r $supply/online ]] || continue\n",
+                "ac_online=false\n"
+                "for supply in \"$power_supply_path\"/*; do\n"
+                "  [[ -r $supply/type ]] || continue\n"
+                "  # tb323fu-touch-patch: also count USB/Wireless chargers (skip Device scope)\n"
+                "  stype=$(<\"$supply/type\")\n"
+                "  [[ $stype == \"Mains\" || $stype == \"USB\" || $stype == \"Wireless\" ]] || continue\n"
+                "  if [[ -r $supply/scope && $(<\"$supply/scope\") == \"Device\" ]]; then\n"
+                "    continue\n"
+                "  fi\n"
+                "  [[ -r $supply/online ]] || continue\n",
+            ),
+            (
+                "battery-health-soh",
+                "  health=$(compute_health \"$energy_full\" \"$energy_full_design\" \"$upower_capacity\")\n"
+                "  if [[ -z $health ]]; then\n"
+                "    sysfs_full=$(read_sysfs_number \"$battery_path/energy_full\" || read_sysfs_number \"$battery_path/charge_full\" || true)\n"
+                "    sysfs_design=$(read_sysfs_number \"$battery_path/energy_full_design\" || read_sysfs_number \"$battery_path/charge_full_design\" || true)\n"
+                "    health=$(compute_health \"$sysfs_full\" \"$sysfs_design\" \"\")\n"
+                "  fi\n"
+                "  [[ -n $health ]] && printf 'health\\t%s\\n' \"${health}%\"\n",
+                "  health=$(compute_health \"$energy_full\" \"$energy_full_design\" \"$upower_capacity\")\n"
+                "  if [[ -z $health ]]; then\n"
+                "    sysfs_full=$(read_sysfs_number \"$battery_path/energy_full\" || read_sysfs_number \"$battery_path/charge_full\" || true)\n"
+                "    sysfs_design=$(read_sysfs_number \"$battery_path/energy_full_design\" || read_sysfs_number \"$battery_path/charge_full_design\" || true)\n"
+                "    health=$(compute_health \"$sysfs_full\" \"$sysfs_design\" \"\")\n"
+                "  fi\n"
+                "  # tb323fu-touch-patch: fall back to state_of_health when full/design are absent\n"
+                "  if [[ -z $health ]]; then\n"
+                "    sysfs_soh=$(read_sysfs_number \"$battery_path/state_of_health\" || true)\n"
+                "    if [[ -n $sysfs_soh ]] && (( sysfs_soh >= 1 && sysfs_soh <= 100 )); then\n"
+                "      health=$sysfs_soh\n"
+                "    fi\n"
+                "  fi\n"
+                "  [[ -n $health ]] && printf 'health\\t%s\\n' \"${health}%\"\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/background/Background.qml",
+        [
+            (
+                "bg-doubletap-sleep",
+                "    onDoubleClicked: function(mouse) {\n"
+                "      if (mouse.button === Qt.RightButton) service.openThemeSwitcher()\n"
+                "      else service.openSelector()\n"
+                "      mouse.accepted = true\n"
+                "    }\n",
+                "    onDoubleClicked: function(mouse) {\n"
+                "      if (mouse.button === Qt.RightButton) service.openThemeSwitcher()\n"
+                "      else Quickshell.execDetached([\"/usr/bin/tb323fu-screen-power\", \"sleep\"]) // tb323fu-touch-patch\n"
+                "      mouse.accepted = true\n"
+                "    }\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/bar/Bar.qml",
+        [
+            (
+                "bar-doubletap-sleep",
+                "      Loader {\n"
+                "        anchors.fill: parent\n"
+                "        sourceComponent: root.vertical ? verticalBar : horizontalBar\n"
+                "      }\n",
+                "      // tb323fu-touch-patch: double-tap empty bar space to sleep\n"
+                "      MouseArea {\n"
+                "        anchors.fill: parent\n"
+                "        acceptedButtons: Qt.LeftButton\n"
+                "        onDoubleClicked: function(mouse) {\n"
+                "          Quickshell.execDetached([\"/usr/bin/tb323fu-screen-power\", \"sleep\"])\n"
+                "          mouse.accepted = true\n"
+                "        }\n"
+                "      }\n"
+                "\n"
+                "      Loader {\n"
+                "        anchors.fill: parent\n"
+                "        sourceComponent: root.vertical ? verticalBar : horizontalBar\n"
+                "      }\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/lock/Service.qml",
+        [
+            (
+                "lock-wake-cmd",
+                "    id: wakeProcess\n"
+                "    command: [\"bash\", \"-c\", \"omarchy-system-wake\"]\n",
+                "    id: wakeProcess\n"
+                "    command: [\"/usr/bin/tb323fu-screen-power\", \"lock-wake\"] // tb323fu-touch-patch\n",
+            ),
+            (
+                "lock-blank-cmd",
+                "    id: blankProcess\n"
+                "    command: [\"bash\", \"-c\", \"omarchy-brightness-keyboard off; omarchy-brightness-display off\"]\n",
+                "    id: blankProcess\n"
+                "    command: [\"/usr/bin/tb323fu-screen-power\", \"blank\"] // tb323fu-touch-patch\n",
+            ),
+            (
+                "lock-idle-ms",
+                "    readonly property int idleMs: 5000\n",
+                "    readonly property int idleMs: 12000 // tb323fu-touch-patch\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/Ui/BackgroundMedia.qml",
+        [
+            (
+                "bg-media-hold-decode",
+                "  property bool constrainDecode: false\n"
+                "  property size decodeSize: Qt.size(0, 0)\n",
+                "  property bool constrainDecode: false\n"
+                "  property size decodeSize: Qt.size(0, 0)\n"
+                "  // tb323fu-touch-patch: preserve last valid decode size across rotation\n"
+                "  property size heldDecodeSize: Qt.size(0, 0)\n"
+                "  onDecodeSizeChanged: {\n"
+                "    if (decodeSize.width > 0 && decodeSize.height > 0) heldDecodeSize = decodeSize\n"
+                "  }\n"
+                "  readonly property size effectiveDecodeSize: heldDecodeSize.width > 0 ? heldDecodeSize : decodeSize\n",
+            ),
+            (
+                "bg-media-retain-image",
+                "      source: !root.constrainDecode || root.decodeSize.width > 0 ? root.imageUrl : \"\"\n"
+                "      fillMode: Image.PreserveAspectCrop\n"
+                "      asynchronous: true\n"
+                "      cache: root.cached\n"
+                "      sourceSize.width: root.constrainDecode ? root.decodeSize.width : (root.version > 0 ? width : 0)\n"
+                "      sourceSize.height: root.constrainDecode ? root.decodeSize.height : (root.version > 0 ? height : 0)\n",
+                "      source: !root.constrainDecode || root.effectiveDecodeSize.width > 0 ? root.imageUrl : \"\"\n"
+                "      fillMode: Image.PreserveAspectCrop\n"
+                "      asynchronous: true\n"
+                "      cache: root.cached\n"
+                "      retainWhileLoading: true // tb323fu-touch-patch\n"
+                "      sourceSize.width: root.constrainDecode ? root.effectiveDecodeSize.width : (root.version > 0 ? width : 0)\n"
+                "      sourceSize.height: root.constrainDecode ? root.effectiveDecodeSize.height : (root.version > 0 ? height : 0)\n",
             ),
         ],
     ),

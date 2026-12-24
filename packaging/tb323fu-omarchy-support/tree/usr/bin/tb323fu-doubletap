@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Software double-tap-to-wake daemon for TB323FU (covers DPMS-off while awake).
+
+Passively reads NVTCapacitiveTouchScreen (no EVIOCGRAB) and invokes
+`tb323fu-screen-power wake` as the active desktop user only when the panel is
+intentionally dark (tb323fu-screen-dark exists or backlight brightness is 0).
+Deep s2idle suspend wake is handled in hardware by NVTCapacitiveWakeGesture
+(KEY_WAKEUP -> XF86WakeUp binding in hypr-tablet.lua).
+"""
+
+import math
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+import time
+
+EV_SYN = 0x00
+EV_ABS = 0x03
+SYN_REPORT = 0x00
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+
+TOUCH_DEVICE_NAME = os.environ.get("TB323FU_TOUCH_DEVICE_NAME", "NVTCapacitiveTouchScreen")
+BACKLIGHT_DIR = Path(os.environ.get("TB323FU_BACKLIGHT_DIR", "/sys/class/backlight/aw99706-backlight"))
+
+
+class DoubleTapDetector:
+    """State machine detecting two quick single-finger taps within dist_ratio * span_x."""
+
+    def __init__(self, span_x, tap_max=0.28, gap_max=0.38, dist_ratio=0.12):
+        self.span_x = float(max(1, span_x))
+        self.tap_max = float(tap_max)
+        self.gap_max = float(gap_max)
+        self.max_dist = self.span_x * float(dist_ratio)
+        self.slot = 0
+        self.slots = {}
+        self.active_down_t = None
+        self.active_start = None
+        self.active_last = None
+        self.active_multi = False
+        self.first_tap_up_t = None
+        self.first_tap_pos = None
+
+    def reset_active(self):
+        self.active_down_t = None
+        self.active_start = None
+        self.active_last = None
+        self.active_multi = False
+
+    def reset(self):
+        self.slots.clear()
+        self.reset_active()
+        self.first_tap_up_t = None
+        self.first_tap_pos = None
+
+    def _dist(self, a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    def feed(self, t, ev_type, code, value):
+        if ev_type == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if value == -1:
+                    self.slots.pop(self.slot, None)
+                else:
+                    entry = self.slots.setdefault(self.slot, {"x": 0, "y": 0, "new": True})
+                    entry["id"] = value
+                    entry["new"] = True
+            elif code == ABS_MT_POSITION_X:
+                self.slots.setdefault(self.slot, {"x": value, "y": 0})["x"] = value
+            elif code == ABS_MT_POSITION_Y:
+                self.slots.setdefault(self.slot, {"x": 0, "y": value})["y"] = value
+            return False
+
+        if ev_type != EV_SYN or code != SYN_REPORT:
+            return False
+
+        count = len(self.slots)
+        if count == 1:
+            pos_dict = next(iter(self.slots.values()))
+            pos = (pos_dict.get("x", 0), pos_dict.get("y", 0))
+            if self.active_down_t is None:
+                self.active_down_t = t
+                self.active_start = pos
+                self.active_last = pos
+                self.active_multi = False
+            else:
+                self.active_last = pos
+                if self._dist(pos, self.active_start) > self.max_dist:
+                    self.active_multi = True
+            return False
+
+        if count > 1:
+            if self.active_down_t is None:
+                self.active_down_t = t
+            self.active_multi = True
+            return False
+
+        # count == 0: all fingers lifted
+        if self.active_down_t is None:
+            return False
+
+        dur = t - self.active_down_t
+        start = self.active_start
+        last = self.active_last
+        invalid = self.active_multi or start is None or last is None
+        self.reset_active()
+
+        if invalid or dur < 0.0 or dur > self.tap_max:
+            self.first_tap_up_t = None
+            self.first_tap_pos = None
+            return False
+
+        if self._dist(start, last) > self.max_dist:
+            self.first_tap_up_t = None
+            self.first_tap_pos = None
+            return False
+
+        if self.first_tap_up_t is not None and self.first_tap_pos is not None:
+            gap = t - self.first_tap_up_t
+            if 0.0 <= gap <= self.gap_max and self._dist(start, self.first_tap_pos) <= self.max_dist:
+                self.first_tap_up_t = None
+                self.first_tap_pos = None
+                return True
+
+        self.first_tap_up_t = t
+        self.first_tap_pos = start
+        return False
+
+
+def find_session_user():
+    env_user = os.environ.get("TB323FU_SESSION_USER")
+    if env_user:
+        try:
+            pw = pwd.getpwnam(env_user)
+            return pw.pw_name, pw.pw_uid, Path(f"/run/user/{pw.pw_uid}")
+        except KeyError:
+            pass
+    run_user = Path("/run/user")
+    if run_user.is_dir():
+        for entry in sorted(run_user.iterdir()):
+            if not entry.name.isdigit():
+                continue
+            uid = int(entry.name)
+            if uid < 1000:
+                continue
+            try:
+                pw = pwd.getpwuid(uid)
+            except KeyError:
+                continue
+            return pw.pw_name, uid, entry
+    return None, None, None
+
+
+def is_panel_dark(runtime_dir):
+    if runtime_dir and (runtime_dir / "tb323fu-screen-dark").exists():
+        return True
+    try:
+        val = int((BACKLIGHT_DIR / "brightness").read_text(encoding="utf-8").strip())
+        return val == 0
+    except (OSError, ValueError):
+        return False
+
+
+def find_hyprland_sig(runtime_dir):
+    hypr_dir = runtime_dir / "hypr"
+    if not hypr_dir.is_dir():
+        return None
+    for entry in sorted(hypr_dir.iterdir()):
+        if entry.is_dir() and (entry / ".socket.sock").exists():
+            return entry.name
+    return None
+
+
+def trigger_wake():
+    user, uid, rt = find_session_user()
+    if user is None or rt is None:
+        return
+    if os.environ.get("TB323FU_DRY_RUN") == "1":
+        print(f"DRY_RUN: wake user={user} uid={uid}")
+        return
+    sig = find_hyprland_sig(rt)
+    env = {
+        "HOME": pwd.getpwuid(uid).pw_dir,
+        "USER": user,
+        "LOGNAME": user,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": str(rt),
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus",
+        "OMARCHY_PATH": "/usr/share/omarchy",
+    }
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    if os.geteuid() == 0:
+        subprocess.run(
+            ["runuser", "-u", user, "--", "/usr/bin/tb323fu-screen-power", "wake"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+    else:
+        subprocess.run(
+            ["/usr/bin/tb323fu-screen-power", "wake"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+
+
+def open_touch_device():
+    import evdev
+
+    for path in sorted(evdev.list_devices()):
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == TOUCH_DEVICE_NAME:
+            caps = dev.capabilities().get(evdev.ecodes.EV_ABS, [])
+            span_x = 19039
+            for code, info in caps:
+                if code == ABS_MT_POSITION_X and hasattr(info, "max") and info.max > info.min:
+                    span_x = info.max - info.min
+            return dev, span_x
+        dev.close()
+    return None, None
+
+
+def main():
+    while True:
+        dev, span_x = open_touch_device()
+        if dev is None:
+            time.sleep(2.0)
+            continue
+        detector = DoubleTapDetector(span_x)
+        try:
+            for ev in dev.read_loop():
+                _, _, rt = find_session_user()
+                if not is_panel_dark(rt):
+                    detector.reset()
+                    continue
+                if detector.feed(ev.timestamp(), ev.type, ev.code, ev.value):
+                    trigger_wake()
+        except OSError:
+            time.sleep(1.0)
+        finally:
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

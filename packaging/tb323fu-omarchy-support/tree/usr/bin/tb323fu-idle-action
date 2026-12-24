@@ -56,12 +56,12 @@ case "$ACTION" in
     fi
     mkdir -p "$RUNTIME_DIR"
     touch "$DPMS_FLAG"
-    run_or_print "dpms-off" /usr/share/omarchy/bin/omarchy-brightness-display off
+    run_or_print "dpms-off" /usr/bin/tb323fu-screen-power blank
     ;;
   dpms-on)
     if [ -f "$DPMS_FLAG" ]; then
       rm -f "$DPMS_FLAG"
-      run_or_print "dpms-on" /usr/share/omarchy/bin/omarchy-brightness-display on
+      run_or_print "dpms-on" /usr/bin/tb323fu-screen-power wake
     fi
     ;;
   suspend)
@@ -73,7 +73,7 @@ case "$ACTION" in
   post-resume)
     mkdir -p "$RUNTIME_DIR"
     date +%s > "$RUNTIME_DIR/tb323fu-last-resume"
-    run_or_print "post-resume" /usr/share/omarchy/bin/omarchy-brightness-display on
+    run_or_print "post-resume" /usr/bin/tb323fu-screen-power after-resume
     ;;
   *)
     echo "Usage: $0 {dim|undim|dpms-off|dpms-on|suspend|post-resume}" >&2

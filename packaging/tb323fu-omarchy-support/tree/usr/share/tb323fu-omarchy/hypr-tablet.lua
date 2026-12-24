@@ -64,7 +64,24 @@ hl.config({
   gestures = {
     workspace_swipe_cancel_ratio = 0.15,
   },
+  misc = {
+    mouse_move_enables_dpms = false,
+    key_press_enables_dpms = false,
+  },
 })
+
+-- Disable Hyprland's instant DPMS alpha snap so tb323fu-screen-power owns smooth backlight fades.
+hl.animation({ leaf = "fadeDpms", enabled = false })
+
+-- Native 120 FPS hold-last-frame rotation animation plugin (optional).
+local rotanim_so = "/usr/lib/tb323fu-omarchy/tb323fu-rotanim.so"
+local ra_fh = io.open(rotanim_so, "r")
+if ra_fh then
+  ra_fh:close()
+  if hl.plugin and type(hl.plugin.load) == "function" then
+    hl.plugin.load(rotanim_so)
+  end
+end
 
 -- Native Hyprland touchscreen gestures via hyprgrass-0.57 (optional).
 -- Keeps native 1-finger browser/app scrolling intact (do NOT load hypr-osk).
@@ -196,8 +213,9 @@ if hl.plugin and hl.plugin.hyprgrass then
   })
 end
 
--- Power button toggles screen off / s2idle sleep instead of opening the system menu.
-o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button", { locked = true })
+-- Power button & hardware double-tap wake gesture route through tb323fu-screen-power.
+o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-screen-power toggle", { locked = true })
+o.bind("XF86WakeUp", "Wake screen", "/usr/bin/tb323fu-screen-power wake", { locked = true })
 
 -- Tablet hotkeys (for external keyboards or mapped buttons).
 o.bind("SUPER + SHIFT + K", "Toggle on-screen keyboard", "/usr/bin/tb323fu-osk-toggle")
@@ -209,6 +227,7 @@ o.bind("SUPER + SHIFT + F", "Cycle tablet refresh rate", "/usr/bin/tb323fu-refre
 
 -- Start tablet background daemons when Hyprland comes up.
 hl.on("hyprland.start", function()
+  hl.exec_cmd("/usr/bin/tb323fu-screen-power ensure-lit")
   hl.exec_cmd("/usr/bin/tb323fu-hypr-autorotate")
   hl.exec_cmd("/usr/bin/tb323fu-osk-watcher")
   hl.exec_cmd("/usr/bin/tb323fu-touch-gestures")

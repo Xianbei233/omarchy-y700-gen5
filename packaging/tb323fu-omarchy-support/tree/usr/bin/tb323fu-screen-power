@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Unified flicker-free screen power, gamma backlight fade, and auto-lock for TB323FU.
+
+Subcommands:
+  sleep        Fade backlight out, ensure lock screen, DPMS off, suspend to s2idle
+  blank        Fade backlight out, ensure lock screen, DPMS off (stay awake)
+  wake         Ensure lock screen (if coming from dark), DPMS on at brightness=0, settle, fade in
+  lock-wake    Like wake, called by LockView; ignores spurious events right after darkening
+  after-resume Same as wake, plus always stamps resume debounce timestamps
+  before-sleep Synchronously fade out, lock, and DPMS off before external suspend
+  toggle       Short power-button press: wake if dark, sleep if lit (with 3-stamp debounce)
+  ensure-lit   Safety net on Hyprland start: ensure panel brightness is not stuck at 0
+"""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def _runtime_dir():
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def _backlight_dir():
+    return Path(os.environ.get("TB323FU_BACKLIGHT_DIR") or "/sys/class/backlight/aw99706-backlight")
+
+
+def _sys_resume_file():
+    return Path(os.environ.get("TB323FU_SYS_RESUME_FILE") or "/run/tb323fu-last-resume")
+
+
+def _uptime_file():
+    return Path(os.environ.get("TB323FU_UPTIME_FILE") or "/proc/uptime")
+
+
+def _debounce_s():
+    try:
+        return float(os.environ.get("TB323FU_POWER_DEBOUNCE_S") or "2.5")
+    except ValueError:
+        return 2.5
+
+
+def _fade_out_ms():
+    return int(os.environ.get("TB323FU_FADE_OUT_MS") or "220")
+
+
+def _fade_in_ms():
+    return int(os.environ.get("TB323FU_FADE_IN_MS") or "260")
+
+
+def _settle_s():
+    return float(os.environ.get("TB323FU_SETTLE_S") or "0.09")
+
+
+def _dry_run():
+    return os.environ.get("TB323FU_DRY_RUN") == "1"
+
+
+def fade_out_curve(t):
+    t = max(0.0, min(1.0, t))
+    return (1.0 - t) ** 2.2
+
+
+def fade_in_curve(t):
+    t = max(0.0, min(1.0, t))
+    return (1.0 - (1.0 - t) ** 2.0) ** 1.8
+
+
+def compute_fade_steps(start, target, steps, curve_fn):
+    """Return integer brightness sequence ending exactly at target."""
+    if steps <= 0:
+        return [int(target)]
+    seq = []
+    if target < start:
+        for i in range(1, steps + 1):
+            frac = curve_fn(i / steps)
+            val = int(round(target + (start - target) * frac))
+            val = max(int(target), min(int(start), val))
+            if not seq or val != seq[-1]:
+                seq.append(val)
+    else:
+        for i in range(1, steps + 1):
+            frac = curve_fn(i / steps)
+            val = int(round(start + (target - start) * frac))
+            val = max(int(start), min(int(target), val))
+            if not seq or val != seq[-1]:
+                seq.append(val)
+    if not seq or seq[-1] != int(target):
+        seq.append(int(target))
+    return seq
+
+
+def read_int(path):
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def read_float(path):
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+        return float(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def read_mono_s():
+    try:
+        first = _uptime_file().read_text(encoding="utf-8").split()[0]
+        return float(first)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def write_text_atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def min_floor(max_b):
+    return max(120, int(max_b * 0.03))
+
+
+def read_max_brightness():
+    val = read_int(_backlight_dir() / "max_brightness")
+    return val if val and val > 0 else 4095
+
+
+def read_brightness():
+    val = read_int(_backlight_dir() / "brightness")
+    return val if val is not None else 0
+
+
+def write_brightness(value, max_b=None, dry_events=None):
+    if max_b is None:
+        max_b = read_max_brightness()
+    clamped = max(0, min(max_b, int(value)))
+    if dry_events is not None:
+        dry_events.append(f"brightness:{clamped}")
+        return True
+    target = _backlight_dir() / "brightness"
+    try:
+        target.write_text(f"{clamped}\n", encoding="utf-8")
+        return True
+    except OSError:
+        # Fallback if udev permissions have not been applied yet.
+        res = subprocess.run(
+            ["brightnessctl", "-q", "set", str(clamped)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+
+
+def save_brightness_if_lit(current, max_b, save_file):
+    """Persist positive brightness only; never overwrite saved value with 0."""
+    if current and current > 0:
+        safe = max(min_floor(max_b), min(max_b, int(current)))
+        write_text_atomic(save_file, f"{safe}\n")
+        return safe
+    return None
+
+
+def load_saved_brightness(max_b, save_file):
+    floor = min_floor(max_b)
+    saved = read_int(save_file)
+    if saved is None or saved <= 0:
+        return max(floor, int(max_b * 0.35))
+    return max(floor, min(max_b, saved))
+
+
+def fade_backlight(start, target, duration_ms, steps, curve_fn, max_b, dry_events=None):
+    seq = compute_fade_steps(start, target, steps, curve_fn)
+    if dry_events is not None:
+        write_brightness(seq[-1], max_b=max_b, dry_events=dry_events)
+        dry_events.append(f"fade:{start}->{target}:{len(seq)}")
+        return
+    step_sleep = (duration_ms / 1000.0) / max(1, len(seq))
+    t0 = time.monotonic()
+    for idx, val in enumerate(seq, 1):
+        write_brightness(val, max_b=max_b)
+        deadline = t0 + idx * step_sleep
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            time.sleep(rem)
+
+
+def _omarchy_env():
+    env = dict(os.environ)
+    env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+    return env
+
+
+def query_dpms():
+    if _dry_run():
+        override = os.environ.get("TB323FU_DRY_DPMS")
+        if override is not None:
+            return override.lower() != "false"
+        return True
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "-j", "monitors"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        mons = json.loads(out)
+        active = [m for m in mons if not m.get("disabled", False)]
+        if not active:
+            return True
+        return all(bool(m.get("dpmsStatus", True)) for m in active)
+    except Exception:
+        return True
+
+
+def set_dpms(enabled, dry_events=None):
+    action = "enable" if enabled else "disable"
+    battery_arg = "on" if enabled else "off"
+    if dry_events is not None:
+        dry_events.append(f"dpms:{action}")
+        return
+    subprocess.Popen(
+        ["omarchy-shell", "-q", "battery", "screen", battery_arg],
+        env=_omarchy_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["hyprctl", "dispatch", f'hl.dsp.dpms({{ action = "{action}" }})'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=3,
+    )
+
+
+def lock_status():
+    if _dry_run():
+        return {"locked": True, "secure": True}
+    try:
+        out = subprocess.check_output(
+            ["omarchy-shell", "lock", "status"],
+            env=_omarchy_env(),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def trigger_lock(dry_events=None):
+    if dry_events is not None:
+        dry_events.append("lock")
+        return
+    subprocess.run(
+        ["omarchy-shell", "lock", "lock"],
+        env=_omarchy_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=2,
+    )
+
+
+def ensure_locked(timeout_s=2.0, dry_events=None):
+    if dry_events is not None:
+        dry_events.append("lock")
+        return True
+    st = lock_status()
+    if st.get("secure") or st.get("locked"):
+        return True
+    trigger_lock()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        st = lock_status()
+        if st.get("secure"):
+            return True
+        time.sleep(0.05)
+    return bool(lock_status().get("locked"))
+
+
+def stamp_resume(rt):
+    write_text_atomic(rt / "tb323fu-last-resume", f"{int(time.time())}\n")
+
+
+def stamp_darken_mono(rt):
+    mono = read_mono_s()
+    if mono is not None:
+        write_text_atomic(rt / "tb323fu-last-darken-mono", f"{mono:.3f}\n")
+
+
+def is_recently_darkened(rt, window_s=1.5):
+    mono = read_mono_s()
+    last = read_float(rt / "tb323fu-last-darken-mono")
+    if mono is None or last is None:
+        return False
+    diff = mono - last
+    return 0.0 <= diff < window_s
+
+
+def stamp_sleep_mono(rt):
+    mono = read_mono_s()
+    if mono is not None:
+        write_text_atomic(rt / "tb323fu-last-sleep-mono", f"{mono:.3f}\n")
+
+
+def is_debounced(rt, now_wall=None, now_mono=None):
+    deb = _debounce_s()
+    if now_wall is None:
+        now_wall = time.time()
+    for path in (_sys_resume_file(), rt / "tb323fu-last-resume"):
+        ts = read_float(path)
+        if ts is not None:
+            diff = now_wall - ts
+            if 0.0 <= diff < deb:
+                return True
+    if now_mono is None:
+        now_mono = read_mono_s()
+    sleep_mono = read_float(rt / "tb323fu-last-sleep-mono")
+    if now_mono is not None and sleep_mono is not None:
+        diff = now_mono - sleep_mono
+        if 0.0 <= diff < deb:
+            return True
+    return False
+
+
+def clear_idle_flags(rt):
+    for name in ("tb323fu-screen-dark", "tb323fu-idle-dpms-off", "tb323fu-idle-dimmed"):
+        try:
+            (rt / name).unlink()
+        except FileNotFoundError:
+            pass
+
+
+def do_darken(rt, suspend=False, dry_events=None):
+    dark_flag = rt / "tb323fu-screen-dark"
+    save_file = rt / "tb323fu-saved-brightness"
+    max_b = read_max_brightness()
+    cur_b = read_brightness()
+    dpms_on = query_dpms()
+
+    if dark_flag.exists() and not dpms_on and cur_b == 0:
+        if suspend:
+            stamp_sleep_mono(rt)
+            if dry_events is not None:
+                dry_events.append("suspend")
+            else:
+                subprocess.run(["systemctl", "suspend"], check=False)
+        return
+
+    if dry_events is not None:
+        dry_events.append("lock-start")
+    else:
+        st = lock_status()
+        if not st.get("secure") and not st.get("locked"):
+            trigger_lock()
+
+    stamp_darken_mono(rt)
+    save_brightness_if_lit(cur_b, max_b, save_file)
+    if cur_b > 0:
+        fade_backlight(cur_b, 0, _fade_out_ms(), 28, fade_out_curve, max_b, dry_events=dry_events)
+    else:
+        write_brightness(0, max_b=max_b, dry_events=dry_events)
+
+    write_text_atomic(dark_flag, "1\n")
+
+    if dry_events is None:
+        # Ensure lock surface is secure before powering down the panel / suspending.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if lock_status().get("secure"):
+                break
+            time.sleep(0.05)
+
+    if dpms_on:
+        set_dpms(False, dry_events=dry_events)
+    stamp_darken_mono(rt)
+
+    if suspend:
+        stamp_sleep_mono(rt)
+        if dry_events is not None:
+            dry_events.append("suspend")
+        else:
+            time.sleep(0.06)
+            subprocess.run(["systemctl", "suspend"], check=False)
+
+
+def do_wake(rt, is_resume=False, from_lock_ui=False, dry_events=None):
+    dark_flag = rt / "tb323fu-screen-dark"
+    save_file = rt / "tb323fu-saved-brightness"
+    if from_lock_ui and is_recently_darkened(rt):
+        if dry_events is not None:
+            dry_events.append("ignored-lock-wake")
+        return
+    max_b = read_max_brightness()
+    cur_b = read_brightness()
+    dpms_on = query_dpms()
+    was_dark = dark_flag.exists() or (not dpms_on) or cur_b == 0
+
+    if is_resume:
+        stamp_resume(rt)
+
+    if not was_dark:
+        clear_idle_flags(rt)
+        if dry_events is not None:
+            dry_events.append("already-lit")
+        return
+
+    stamp_resume(rt)
+    # Lock BEFORE lighting the panel so the unlocked desktop never flashes on wake.
+    ensure_locked(timeout_s=1.8, dry_events=dry_events)
+
+    # Guarantee backlight is 0 prior to enabling DPMS to eliminate panel flash.
+    write_brightness(0, max_b=max_b, dry_events=dry_events)
+    if not dpms_on or dark_flag.exists():
+        set_dpms(True, dry_events=dry_events)
+
+    if dry_events is None:
+        time.sleep(_settle_s())
+
+    target = load_saved_brightness(max_b, save_file)
+    fade_backlight(0, target, _fade_in_ms(), 32, fade_in_curve, max_b, dry_events=dry_events)
+    clear_idle_flags(rt)
+
+
+def do_ensure_lit(rt, dry_events=None):
+    dark_flag = rt / "tb323fu-screen-dark"
+    save_file = rt / "tb323fu-saved-brightness"
+    max_b = read_max_brightness()
+    cur_b = read_brightness()
+    if cur_b > 0:
+        save_brightness_if_lit(cur_b, max_b, save_file)
+        if query_dpms():
+            clear_idle_flags(rt)
+        return
+    if dark_flag.exists() or not query_dpms():
+        return
+    target = load_saved_brightness(max_b, save_file)
+    write_brightness(target, max_b=max_b, dry_events=dry_events)
+    clear_idle_flags(rt)
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) != 1 or args[0] not in (
+        "sleep",
+        "blank",
+        "wake",
+        "lock-wake",
+        "after-resume",
+        "before-sleep",
+        "toggle",
+        "ensure-lit",
+    ):
+        print(
+            "Usage: tb323fu-screen-power {sleep|blank|wake|lock-wake|after-resume|before-sleep|toggle|ensure-lit}",
+            file=sys.stderr,
+        )
+        return 2
+
+    cmd = args[0]
+    rt = _runtime_dir()
+    rt.mkdir(parents=True, exist_ok=True)
+    lock_path = rt / "tb323fu-screen-power.lock"
+
+    dry_events = [] if _dry_run() else None
+
+    with lock_path.open("a+") as lock_fh:
+        # Serialize transitions so overlapping power-key / hypridle / double-tap calls never fight.
+        if cmd == "toggle":
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+        else:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        if cmd == "toggle":
+            if is_debounced(rt):
+                if dry_events is not None:
+                    print("DRY_RUN: debounced")
+                return 0
+            dark = (rt / "tb323fu-screen-dark").exists() or (not query_dpms()) or read_brightness() == 0
+            if dark:
+                do_wake(rt, is_resume=False, dry_events=dry_events)
+            else:
+                do_darken(rt, suspend=True, dry_events=dry_events)
+        elif cmd == "sleep":
+            do_darken(rt, suspend=True, dry_events=dry_events)
+        elif cmd == "blank":
+            do_darken(rt, suspend=False, dry_events=dry_events)
+        elif cmd == "before-sleep":
+            do_darken(rt, suspend=False, dry_events=dry_events)
+            stamp_sleep_mono(rt)
+        elif cmd == "wake":
+            do_wake(rt, is_resume=False, from_lock_ui=False, dry_events=dry_events)
+        elif cmd == "lock-wake":
+            do_wake(rt, is_resume=False, from_lock_ui=True, dry_events=dry_events)
+        elif cmd == "after-resume":
+            do_wake(rt, is_resume=True, dry_events=dry_events)
+        elif cmd == "ensure-lit":
+            do_ensure_lit(rt, dry_events=dry_events)
+
+    if dry_events is not None:
+        print("DRY_RUN: " + " ".join(dry_events))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

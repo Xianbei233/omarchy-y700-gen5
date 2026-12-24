@@ -50,6 +50,10 @@ is_recent_mono() {
   [ "$diff" -ge 0 ] && [ "$diff" -lt "$DEBOUNCE_S" ]
 }
 
+if [ "${TB323FU_DRY_RUN:-0}" != "1" ] && [ -x /usr/bin/tb323fu-screen-power ]; then
+  exec /usr/bin/tb323fu-screen-power toggle
+fi
+
 mkdir -p "$RUNTIME_DIR"
 exec 9>"$LOCK_FILE"
 flock -n 9 || exit 0

@@ -35,5 +35,5 @@
     - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。
 
 11. **[omamobile/omamobile](https://github.com/omamobile/omamobile)**（MIT）
-    - 拆分并适配了下拉快捷控制中心与通知栏（`tb323fu.quicksettings`）、多任务卡片切换器（`tb323fu.switcher`）、Chromium 系浏览器长按右键判定逻辑（并入 `tb323fu-two-finger-rightclick`）以及 Omarchy 4.6.2 触屏补丁思路（锁屏内嵌触屏键盘 + PAM 修复、Polkit 虚拟键盘兼容、通知滑动消除与 `forget` IPC、菜单右滑返回，见 `tb323fu-apply-omarchy-touch`）。
+    - 拆分并适配了下拉快捷控制中心与通知栏（`tb323fu.quicksettings`）、多任务卡片切换器（`tb323fu.switcher`）、Chromium 系浏览器长按右键判定逻辑（并入 `tb323fu-two-finger-rightclick`）以及 Omarchy 4.6.2 触屏补丁思路（锁屏内嵌触屏键盘 + PAM 修复、Polkit 虚拟键盘兼容、通知滑动消除与 `forget` IPC、菜单右滑返回、双击熄屏/亮屏与壁纸旋转防闪，见 `tb323fu-apply-omarchy-touch` 与 `tb323fu-doubletap`）；旋转残影交叉渐变动画思路亦参考其 `0002-render-hold-the-last-frame-across-a-rotation` 补丁，但改为独立的 Hyprland 0.57.2 动态插件 `tb323fu-rotanim.so` 实现，无需重编 Hyprland。
     - **未引入** `squeekboard`（保留 Fcitx5 + 万象拼音 OSK）、未引入 `hypr/phone.lua` 强制单窗口最大化规则、也未替换现有桌面状态栏。

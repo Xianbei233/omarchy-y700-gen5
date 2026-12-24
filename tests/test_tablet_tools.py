@@ -531,13 +531,13 @@ class TestPowerAndIdle(unittest.TestCase):
         self.assertIn("timeout = 120", cfg)
         self.assertIn("timeout = 180", cfg)
         self.assertIn("timeout = 300", cfg)
-        self.assertIn("omarchy-brightness-display off", cfg)
+        self.assertIn("before_sleep_cmd = /usr/bin/tb323fu-screen-power before-sleep", cfg)
         self.assertIn("tb323fu-idle-action dim", cfg)
         self.assertIn("tb323fu-idle-action undim", cfg)
         self.assertIn("tb323fu-idle-action dpms-off", cfg)
         self.assertIn("tb323fu-idle-action dpms-on", cfg)
         self.assertIn("tb323fu-idle-action suspend", cfg)
-        self.assertIn("after_sleep_cmd = /usr/bin/tb323fu-idle-action post-resume", cfg)
+        self.assertIn("after_sleep_cmd = /usr/bin/tb323fu-screen-power after-resume", cfg)
 
     def test_idle_action_honors_stay_awake(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -941,7 +941,15 @@ class TestOmamobilePorts(unittest.TestCase):
             # Create mock Omarchy 4.6.2 target files matching exact live anchors.
             files = {
                 "usr/share/omarchy/shell/plugins/lock/LockView.qml": (
+                    "import QtQuick\n"
+                    "import QtQuick.Effects\n"
                     "Item {\n"
+                    "    MouseArea {\n"
+                    "      anchors.fill: parent\n"
+                    "      hoverEnabled: true\n"
+                    "      onClicked: { root.wakeRequested(); root.forcePasswordFocus() }\n"
+                    "      onPositionChanged: root.wakeRequested()\n"
+                    "    }\n"
                     "    BorderSurface {\n"
                     "      id: inputField\n"
                     "      width: root.fieldWidth\n"
@@ -997,6 +1005,63 @@ class TestOmamobilePorts(unittest.TestCase):
                     "      padding: root.contentMargin\n"
                     "    }\n"
                 ),
+                "usr/bin/omarchy-battery-status": (
+                    "#!/bin/bash\n"
+                    "if microwatts=$(read_sysfs_number \"$battery_path/power_now\"); then\n"
+                    "  power_rate_raw=$(awk -v microwatts=\"$microwatts\" 'BEGIN { print microwatts / 1000000 }')\n"
+                    "elif microamps=$(read_sysfs_number \"$battery_path/current_now\") && microvolts=$(read_sysfs_number \"$battery_path/voltage_now\"); then\n"
+                    "  power_rate_raw=$(awk -v microamps=\"$microamps\" -v microvolts=\"$microvolts\" 'BEGIN { print microamps * microvolts / 1000000000000 }')\n"
+                    "fi\n"
+                    "ac_online=false\n"
+                    "for supply in \"$power_supply_path\"/*; do\n"
+                    "  [[ -r $supply/type ]] || continue\n"
+                    "  [[ $(<\"$supply/type\") == \"Mains\" ]] || continue\n"
+                    "  [[ -r $supply/online ]] || continue\n"
+                    "done\n"
+                    "  health=$(compute_health \"$energy_full\" \"$energy_full_design\" \"$upower_capacity\")\n"
+                    "  if [[ -z $health ]]; then\n"
+                    "    sysfs_full=$(read_sysfs_number \"$battery_path/energy_full\" || read_sysfs_number \"$battery_path/charge_full\" || true)\n"
+                    "    sysfs_design=$(read_sysfs_number \"$battery_path/energy_full_design\" || read_sysfs_number \"$battery_path/charge_full_design\" || true)\n"
+                    "    health=$(compute_health \"$sysfs_full\" \"$sysfs_design\" \"\")\n"
+                    "  fi\n"
+                    "  [[ -n $health ]] && printf 'health\\t%s\\n' \"${health}%\"\n"
+                ),
+                "usr/share/omarchy/shell/plugins/background/Background.qml": (
+                    "    onDoubleClicked: function(mouse) {\n"
+                    "      if (mouse.button === Qt.RightButton) service.openThemeSwitcher()\n"
+                    "      else service.openSelector()\n"
+                    "      mouse.accepted = true\n"
+                    "    }\n"
+                ),
+                "usr/share/omarchy/shell/plugins/bar/Bar.qml": (
+                    "      Loader {\n"
+                    "        anchors.fill: parent\n"
+                    "        sourceComponent: root.vertical ? verticalBar : horizontalBar\n"
+                    "      }\n"
+                ),
+                "usr/share/omarchy/shell/plugins/lock/Service.qml": (
+                    "  Process {\n"
+                    "    id: wakeProcess\n"
+                    "    command: [\"bash\", \"-c\", \"omarchy-system-wake\"]\n"
+                    "  }\n"
+                    "  Process {\n"
+                    "    id: blankProcess\n"
+                    "    command: [\"bash\", \"-c\", \"omarchy-brightness-keyboard off; omarchy-brightness-display off\"]\n"
+                    "  }\n"
+                    "  Timer {\n"
+                    "    readonly property int idleMs: 5000\n"
+                    "  }\n"
+                ),
+                "usr/share/omarchy/shell/Ui/BackgroundMedia.qml": (
+                    "  property bool constrainDecode: false\n"
+                    "  property size decodeSize: Qt.size(0, 0)\n"
+                    "      source: !root.constrainDecode || root.decodeSize.width > 0 ? root.imageUrl : \"\"\n"
+                    "      fillMode: Image.PreserveAspectCrop\n"
+                    "      asynchronous: true\n"
+                    "      cache: root.cached\n"
+                    "      sourceSize.width: root.constrainDecode ? root.decodeSize.width : (root.version > 0 ? width : 0)\n"
+                    "      sourceSize.height: root.constrainDecode ? root.decodeSize.height : (root.version > 0 ? height : 0)\n"
+                ),
             }
             originals = {}
             for rel, content in files.items():
@@ -1008,7 +1073,7 @@ class TestOmamobilePorts(unittest.TestCase):
             kp_src = TREE / "usr" / "share" / "tb323fu-omarchy" / "lock" / "TouchKeypad.qml"
             rep1 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
             self.assertEqual(rep1["warnings"], [])
-            self.assertEqual(len(rep1["applied"]), 14)
+            self.assertEqual(len(rep1["applied"]), 26)
             self.assertTrue((root / "etc/pam.d/omarchy-lock-password").is_file())
             self.assertTrue((root / "usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml").is_file())
 
@@ -1016,7 +1081,7 @@ class TestOmamobilePorts(unittest.TestCase):
             rep2 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
             self.assertEqual(rep2["applied"], [])
             self.assertEqual(rep2["warnings"], [])
-            self.assertEqual(len(rep2["already"]), 14)
+            self.assertEqual(len(rep2["already"]), 26)
 
             # Check passes with 0 missing.
             chk = self.patcher.run_patcher(root_dir=root, mode="check", keypad_source=kp_src)
@@ -1128,8 +1193,262 @@ class TestOmamobilePorts(unittest.TestCase):
         self.assertEqual(self.backact.find_open_overlay_plugin(layers), "tb323fu.quicksettings")
 
         lua = (TREE / "usr" / "share" / "tb323fu-omarchy" / "hypr-tablet.lua").read_text(encoding="utf-8")
-        for token in ("tb323fu.quicksettings", "tb323fu.switcher", "/usr/bin/tb323fu-back-action"):
+        for token in (
+            "tb323fu.quicksettings",
+            "tb323fu.switcher",
+            "/usr/bin/tb323fu-back-action",
+            "mouse_move_enables_dpms = false",
+            "key_press_enables_dpms = false",
+            'leaf = "fadeDpms", enabled = false',
+            'o.bind("XF86WakeUp", "Wake screen", "/usr/bin/tb323fu-screen-power wake", { locked = true })',
+            "/usr/bin/tb323fu-screen-power toggle",
+            "/usr/bin/tb323fu-screen-power ensure-lit",
+            "/usr/lib/tb323fu-omarchy/tb323fu-rotanim.so",
+        ):
             self.assertIn(token, lua)
+
+
+class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
+    def setUp(self):
+        self.sp = load_python_script("tb323fu_screen_power", BIN / "tb323fu-screen-power")
+        self.dt = load_python_script("tb323fu_doubletap", BIN / "tb323fu-doubletap")
+        self.patcher = load_python_script("tb323fu_apply_touch_batt", BIN / "tb323fu-apply-omarchy-touch")
+
+    def test_gamma_curves_and_saved_brightness(self):
+        down = self.sp.compute_fade_steps(1000, 0, 28, self.sp.fade_out_curve)
+        up = self.sp.compute_fade_steps(0, 1000, 32, self.sp.fade_in_curve)
+        self.assertEqual(down[-1], 0)
+        self.assertEqual(down, sorted(down, reverse=True))
+        self.assertEqual(up[-1], 1000)
+        self.assertEqual(up, sorted(up))
+        self.assertGreater(len(down), 5)
+        self.assertGreater(len(up), 5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save = Path(tmp) / "saved"
+            self.assertIsNone(self.sp.save_brightness_if_lit(0, 4095, save))
+            self.assertFalse(save.exists())
+            self.assertEqual(self.sp.save_brightness_if_lit(50, 4095, save), 122)
+            self.assertEqual(self.sp.load_saved_brightness(4095, save), 122)
+            self.assertEqual(self.sp.save_brightness_if_lit(2048, 4095, save), 2048)
+            self.assertEqual(self.sp.load_saved_brightness(4095, save), 2048)
+            save.write_text("0\n", encoding="utf-8")
+            self.assertGreaterEqual(self.sp.load_saved_brightness(4095, save), 122)
+
+    def test_screen_power_dry_run_transitions_and_debounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            bl = Path(tmp) / "bl"
+            rt.mkdir()
+            bl.mkdir()
+            (bl / "max_brightness").write_text("4095\n", encoding="utf-8")
+            (bl / "brightness").write_text("1200\n", encoding="utf-8")
+            sys_res = Path(tmp) / "sys-res"
+            uptime = Path(tmp) / "uptime"
+            uptime.write_text("200.0 400.0\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                XDG_RUNTIME_DIR=str(rt),
+                TB323FU_BACKLIGHT_DIR=str(bl),
+                TB323FU_SYS_RESUME_FILE=str(sys_res),
+                TB323FU_UPTIME_FILE=str(uptime),
+                TB323FU_DRY_RUN="1",
+                TB323FU_DRY_DPMS="true",
+            )
+            script = str(BIN / "tb323fu-screen-power")
+            out_sleep = subprocess.check_output([script, "sleep"], env=env, text=True)
+            self.assertIn("lock-start", out_sleep)
+            self.assertIn("fade:1200->0:", out_sleep)
+            self.assertIn("dpms:disable", out_sleep)
+            self.assertIn("suspend", out_sleep)
+            self.assertTrue((rt / "tb323fu-screen-dark").exists())
+            self.assertEqual((rt / "tb323fu-saved-brightness").read_text(encoding="utf-8").strip(), "1200")
+
+            # Immediately toggling after sleep hits monotonic debounce.
+            out_deb = subprocess.check_output([script, "toggle"], env=env, text=True)
+            self.assertIn("debounced", out_deb)
+
+            # Immediately calling lock-wake after sleep is suppressed, while explicit wake succeeds.
+            env_wake = dict(env, TB323FU_DRY_DPMS="false")
+            (bl / "brightness").write_text("0\n", encoding="utf-8")
+            out_lw = subprocess.check_output([script, "lock-wake"], env=env_wake, text=True)
+            self.assertIn("ignored-lock-wake", out_lw)
+            self.assertTrue((rt / "tb323fu-screen-dark").exists())
+
+            # Wake after resume fades back up from 0 after locking and enabling DPMS.
+            out_wake = subprocess.check_output([script, "after-resume"], env=env_wake, text=True)
+            self.assertIn("lock brightness:0 dpms:enable brightness:1200 fade:0->1200:", out_wake)
+            self.assertFalse((rt / "tb323fu-screen-dark").exists())
+
+            # Calling wake while already lit does not flash.
+            (bl / "brightness").write_text("1200\n", encoding="utf-8")
+            out_lit = subprocess.check_output([script, "wake"], env=env, text=True)
+            self.assertIn("already-lit", out_lit)
+
+            # ensure-lit restores stuck 0 when not intentionally dark.
+            (bl / "brightness").write_text("0\n", encoding="utf-8")
+            out_ensure = subprocess.check_output([script, "ensure-lit"], env=env, text=True)
+            self.assertIn("brightness:1200", out_ensure)
+
+    def test_doubletap_detector_sequences(self):
+        def tap(det, t_down, dur, x, y, tid):
+            self.assertFalse(det.feed(t_down, 3, 57, tid))
+            self.assertFalse(det.feed(t_down, 3, 53, x))
+            self.assertFalse(det.feed(t_down, 3, 54, y))
+            self.assertFalse(det.feed(t_down, 0, 0, 0))
+            self.assertFalse(det.feed(t_down + dur, 3, 57, -1))
+            return det.feed(t_down + dur, 0, 0, 0)
+
+        det = self.dt.DoubleTapDetector(span_x=10000)
+        self.assertFalse(tap(det, 1.00, 0.08, 4000, 5000, 1))
+        self.assertTrue(tap(det, 1.25, 0.08, 4100, 5050, 2))
+
+        # Gap too large -> does not fire.
+        det.reset()
+        self.assertFalse(tap(det, 2.00, 0.08, 4000, 5000, 3))
+        self.assertFalse(tap(det, 2.60, 0.08, 4000, 5000, 4))
+
+        # Distance too large -> does not fire.
+        det.reset()
+        self.assertFalse(tap(det, 3.00, 0.08, 1000, 5000, 5))
+        self.assertFalse(tap(det, 3.20, 0.08, 5000, 5000, 6))
+
+        # Long hold -> does not fire.
+        det.reset()
+        self.assertFalse(tap(det, 4.00, 0.45, 4000, 5000, 7))
+        self.assertFalse(tap(det, 4.55, 0.08, 4000, 5000, 8))
+
+        # Two-finger touch cancels.
+        det.reset()
+        det.feed(5.00, 3, 57, 9)
+        det.feed(5.00, 3, 53, 4000)
+        det.feed(5.00, 3, 54, 5000)
+        det.feed(5.00, 0, 0, 0)
+        det.feed(5.04, 3, 47, 1)
+        det.feed(5.04, 3, 57, 10)
+        det.feed(5.04, 0, 0, 0)
+        det.feed(5.10, 3, 57, -1)
+        det.feed(5.10, 3, 47, 0)
+        det.feed(5.10, 3, 57, -1)
+        self.assertFalse(det.feed(5.10, 0, 0, 0))
+        self.assertFalse(tap(det, 5.25, 0.08, 4000, 5000, 11))
+
+    def test_patched_battery_status_qcom_battmgr_mock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            (mock_bin / "upower").write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-e\" ]; then\n"
+                "  echo /org/freedesktop/UPower/devices/battery_qcom_battmgr_bat\n"
+                "else\n"
+                "  cat <<'UP'\n"
+                "  native-path:          qcom-battmgr-bat\n"
+                "  power supply:         yes\n"
+                "    state:              discharging\n"
+                "    energy:             0 Wh\n"
+                "    energy-full:        0 Wh\n"
+                "    energy-full-design: 0 Wh\n"
+                "    energy-rate:        0 W\n"
+                "    percentage:         82%\n"
+                "UP\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "upower").chmod(0o755)
+            (mock_bin / "omarchy-i18n").write_text(
+                "#!/bin/sh\n"
+                "shift\n"
+                "printf '%s' \"$*\"\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "omarchy-i18n").chmod(0o755)
+
+            ps = root / "power_supply"
+            bat = ps / "qcom-battmgr-bat"
+            bat.mkdir(parents=True)
+            for k, v in {
+                "type": "Battery",
+                "power_now": "0",
+                "current_now": "-423000",
+                "voltage_now": "4243000",
+                "voltage_max": "4530000",
+                "charge_counter": "7554000",
+                "state_of_health": "100",
+                "time_to_empty_avg": "64020",
+                "time_to_full_avg": "0",
+                "cycle_count": "8",
+            }.items():
+                (bat / k).write_text(f"{v}\n", encoding="utf-8")
+
+            usb = ps / "qcom-battmgr-usb"
+            usb.mkdir()
+            (usb / "type").write_text("USB\n", encoding="utf-8")
+            (usb / "online").write_text("1\n", encoding="utf-8")
+
+            # Standalone mock script reproducing the exact patched sections of omarchy-battery-status.
+            batt_script = root / "usr/bin/omarchy-battery-status"
+            batt_script.parent.mkdir(parents=True)
+            batt_script.write_text(
+                "#!/bin/bash\n"
+                "power_supply_path=\"${OMARCHY_POWER_SUPPLY_PATH}\"\n"
+                "battery_path=\"$power_supply_path/qcom-battmgr-bat\"\n"
+                "read_sysfs_number() { local v; { v=$(<\"$1\"); } 2>/dev/null || return 1; [[ $v =~ ^-?[0-9]+$ ]] || return 1; echo \"$v\"; }\n"
+                "battery_info=$(upower -i x)\n"
+                "percentage=$(awk '/percentage/ { print int($2); exit }' <<<\"$battery_info\")\n"
+                "capacity=$(awk '/energy-full:/ { printf \"%d\", $2; exit }' <<<\"$battery_info\")\n"
+                "energy=$(awk '/^ *energy:/ { print $2; exit }' <<<\"$battery_info\")\n"
+                "energy_full=$(awk '/energy-full:/ { print $2; exit }' <<<\"$battery_info\")\n"
+                "energy_full_design=$(awk '/energy-full-design:/ { print $2; exit }' <<<\"$battery_info\")\n"
+                "upower_capacity=\"\"\n"
+                "upower_hours=\"\"\n"
+                "power_rate_raw=0\n"
+                "state=$(awk '/state/ { print $2; exit }' <<<\"$battery_info\")\n"
+                "if microwatts=$(read_sysfs_number \"$battery_path/power_now\"); then\n"
+                "  power_rate_raw=$(awk -v microwatts=\"$microwatts\" 'BEGIN { print microwatts / 1000000 }')\n"
+                "elif microamps=$(read_sysfs_number \"$battery_path/current_now\") && microvolts=$(read_sysfs_number \"$battery_path/voltage_now\"); then\n"
+                "  power_rate_raw=$(awk -v microamps=\"$microamps\" -v microvolts=\"$microvolts\" 'BEGIN { print microamps * microvolts / 1000000000000 }')\n"
+                "fi\n"
+                "power_rate=$(awk -v rate=\"${power_rate_raw:-0}\" 'BEGIN { if (rate < 0) rate = -rate; r = sprintf(\"%.1f\", rate); sub(/\\.0$/, \"\", r); print r }')\n"
+                "charge_limit=100\n"
+                "minutes_remaining=$(awk -v energy=\"$energy\" -v full=\"$energy_full\" -v rate=\"${power_rate_raw:-0}\" -v state=\"$state\" -v limit=\"$charge_limit\" -v fallback=\"$upower_hours\" 'BEGIN { if (rate < 0) rate = -rate; if (energy != \"\" && full != \"\" && rate > 0.2) { hours = energy / rate } else { hours = fallback } if (hours == \"\" || hours <= 0) exit; printf \"%d\", int(hours * 60 + 0.5) }')\n"
+                "time_remaining=\"$minutes_remaining\"\n"
+                "ac_online=false\n"
+                "for supply in \"$power_supply_path\"/*; do\n"
+                "  [[ -r $supply/type ]] || continue\n"
+                "  [[ $(<\"$supply/type\") == \"Mains\" ]] || continue\n"
+                "  [[ -r $supply/online ]] || continue\n"
+                "  if [[ $(<\"$supply/online\") == \"1\" ]]; then ac_online=true; break; fi\n"
+                "done\n"
+                "compute_health() { awk -v f=\"$1\" -v d=\"$2\" -v c=\"$3\" 'BEGIN { if (f+0>0 && d+0>0) p=(f/d)*100; else if (c+0>0) p=c+0; else exit; printf \"%d\", int(p+0.5) }'; }\n"
+                "printf 'rate\\t%sW\\n' \"$power_rate\"\n"
+                "printf 'size\\t%sWh\\n' \"$capacity\"\n"
+                "printf 'time\\t%s\\n' \"$time_remaining\"\n"
+                "printf 'ac\\t%s\\n' \"$ac_online\"\n"
+                "  health=$(compute_health \"$energy_full\" \"$energy_full_design\" \"$upower_capacity\")\n"
+                "  if [[ -z $health ]]; then\n"
+                "    sysfs_full=$(read_sysfs_number \"$battery_path/energy_full\" || read_sysfs_number \"$battery_path/charge_full\" || true)\n"
+                "    sysfs_design=$(read_sysfs_number \"$battery_path/energy_full_design\" || read_sysfs_number \"$battery_path/charge_full_design\" || true)\n"
+                "    health=$(compute_health \"$sysfs_full\" \"$sysfs_design\" \"\")\n"
+                "  fi\n"
+                "  [[ -n $health ]] && printf 'health\\t%s\\n' \"${health}%\"\n",
+                encoding="utf-8",
+            )
+            batt_script.chmod(0o755)
+            rep = self.patcher.run_patcher(root_dir=root, mode="apply")
+            self.assertEqual(
+                [w for w in rep["warnings"] if "omarchy-battery-status" in w],
+                [],
+            )
+            env = dict(os.environ, OMARCHY_POWER_SUPPLY_PATH=str(ps), PATH=f"{mock_bin}:{os.environ['PATH']}")
+            out = subprocess.check_output([str(batt_script)], env=env, text=True)
+            kv = dict(line.split("\t", 1) for line in out.strip().splitlines())
+            self.assertEqual(kv["rate"], "1.8W")
+            self.assertEqual(kv["size"], "36Wh")
+            self.assertEqual(kv["health"], "100%")
+            self.assertEqual(kv["ac"], "true")
+            self.assertTrue(int(kv["time"]) > 900)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,2 @@
+# Allow members of the video group (logged-in local user) to fade aw99706-backlight smoothly.
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="aw99706-backlight", RUN+="/bin/sh -c 'chgrp video /sys$devpath/brightness /sys$devpath/bl_power && chmod 0664 /sys$devpath/brightness /sys$devpath/bl_power'"

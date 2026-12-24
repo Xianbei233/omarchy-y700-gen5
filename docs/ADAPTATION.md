@@ -64,3 +64,15 @@
 - **`tb323fu-back-action`**：左右边缘内滑智能返回（优先收起 OSK → 隐藏已打开的快捷面板/切换器 → 发送 `Escape`）。
 - **`tb323fu-apply-omarchy-touch` + pacman Hook `95-tb323fu-omarchy-touch.hook`**：幂等修补 Omarchy 4.6.2 的 `/etc/pam.d/omarchy-lock-password`、锁屏内嵌双模触屏键盘 `TouchKeypad.qml`（`ABC` 全键盘 + `123`/符号键盘）、Polkit 虚拟键盘兼容、通知横幅滑动关闭与常驻 `✕`、`notifications forget` IPC 及菜单右滑返回。
 - **Chromium 长按右键**：并入 `tb323fu-two-finger-rightclick`，在 Chromium/Chrome/Brave 及其 WebApp 上单指原地长按 500 ms 松手后触发右键菜单（自动跳过覆盖层与 Firefox）。
+
+## 8. 平滑熄屏/亮屏、自动锁屏、双击唤醒与旋转动画
+
+- **统一屏幕电源与 gamma 渐变（`/usr/bin/tb323fu-screen-power`）**：通过 `flock` 串行化 `sleep` / `blank` / `wake` / `after-resume` / `before-sleep` / `toggle` / `ensure-lit`，配合 `/usr/lib/udev/rules.d/71-tb323fu-backlight.rules` 授予 `video` 组直接读写 `aw99706-backlight` 的权限。
+  - 熄屏先触发 `omarchy-shell lock lock`，用 `(1 - t)^2.2` gamma 曲线在 `220 ms` 内平滑压暗至 `0`（不覆盖非零亮度缓存），确认锁屏进入 `secure: true` 后再执行一次 DPMS 禁用并按需挂起到 `s2idle`。
+  - 亮屏先确认锁屏（防止闪现桌面）、强制将背光归 `0` 后再单次启用 DPMS，静置 `90 ms` 等待首帧提交，再以 `(1 - (1 - t)^2.0)^1.8` 在 `260 ms` 内渐亮至保存亮度（最低保底 `max(120, 3%)`）。
+  - `hypr-tablet.lua` 关闭 `misc.mouse_move_enables_dpms`、`misc.key_press_enables_dpms` 与 `fadeDpms`，消除双写 DPMS 导致的闪烁。
+- **双击熄屏与双击亮屏**：
+  - 双击亮屏：深度 `s2idle` 由 `NVTCapacitiveWakeGesture`（`KEY_WAKEUP` -> `XF86WakeUp`）硬件唤醒；仅 DPMS 关屏未挂起时由被动读取 `NVTCapacitiveTouchScreen`（无 `EVIOCGRAB`）的 `tb323fu-doubletap.service` 识别双击并唤醒。
+  - 双击熄屏：通过 `tb323fu-apply-omarchy-touch` 修补桌面 `Background.qml`、状态栏空白处 `Bar.qml` 及锁屏背景 `LockView.qml`，统一调用 `tb323fu-screen-power sleep`。
+- **原生 120 FPS 旋转动画插件（`tools/rotanim/tb323fu-rotanim.cpp` + `tools/build-rotanim.sh`）**：通过 `dlsym` 动态挂钩 Hyprland 0.57.2 的 `IHyprRenderer::renderMonitor` 与 `CHyprOpenGLImpl::end`，在旋转前保留半分辨率帧快照，按 Android `ScreenRotationAnimation` 曲线（`283 ms` / `383 ms` `(0.2, 0, 0, 1)` 旋转 + `116 ms` `(0.57, 0, 0.71, 0.43)` 淡出）在 OpenGL ES 3.0 中平滑过渡；同时修补 `BackgroundMedia.qml` 保留 `heldDecodeSize` 与 `retainWhileLoading: true` 防止壁纸闪黑。
+- **官方电池插件修复（`omarchy-battery-status` 幂等补丁）**：针对 `qcom-battmgr-bat` 的 `power_now=0`、空 `charge_full`/`charge_full_design` 问题，改用 `current_now * voltage_now` 实时功率，按 `charge_counter / percentage` 与标称电压（`voltage_max >= 4.45V` 取 `3.89V`）推算 `Wh` 容量及剩余时间，支持 `USB`/`Wireless` 充电器在线检测（跳过 `scope=Device`），并回退读取 `state_of_health` 作为健康度。

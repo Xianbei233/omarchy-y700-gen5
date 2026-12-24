@@ -1,0 +1,12 @@
+[Unit]
+Description=TB323FU passive double-tap-to-wake daemon
+After=systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tb323fu-doubletap
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -19,11 +19,12 @@ post_install() {
     systemctl --global enable tb323fu-speaker-gain.service >/dev/null 2>&1 || true
   fi
 
-  # Enable virtual trackpad injector and rotation-aware two-finger right-click daemons.
+  # Enable virtual trackpad injector, right-click, and double-tap wake daemons.
   if [ -d /run/systemd/system ]; then
     systemctl enable \
       tb323fu-trackpad-injector.service \
-      tb323fu-two-finger-rightclick.service >/dev/null 2>&1 || true
+      tb323fu-two-finger-rightclick.service \
+      tb323fu-doubletap.service >/dev/null 2>&1 || true
   fi
 
   # Apply idempotent Omarchy touch patches (lock keypad, PAM, polkit OSK, toast swipe, menu swipe).
