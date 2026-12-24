@@ -535,7 +535,7 @@ class TestPowerAndIdle(unittest.TestCase):
         self.assertIn("tb323fu-idle-action dim", cfg)
         self.assertIn("tb323fu-idle-action undim", cfg)
         self.assertIn("tb323fu-idle-action dpms-off", cfg)
-        self.assertIn("tb323fu-idle-action dpms-on", cfg)
+        self.assertNotIn("tb323fu-idle-action dpms-on", cfg)
         self.assertIn("tb323fu-idle-action suspend", cfg)
         self.assertIn("after_sleep_cmd = /usr/bin/tb323fu-screen-power after-resume", cfg)
 
@@ -1307,6 +1307,66 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
             (bl / "brightness").write_text("0\n", encoding="utf-8")
             out_ensure = subprocess.check_output([script, "ensure-lit"], env=env, text=True)
             self.assertIn("brightness:1200", out_ensure)
+
+    def test_screen_power_dim_undim_and_blank_preserves_brightness(self):
+        self.assertEqual(self.sp.compute_dim_target(1200, 4095), 420)
+        self.assertEqual(self.sp.compute_dim_target(532, 4095), 186)
+        self.assertEqual(self.sp.compute_dim_target(120, 4095), 60)
+        self.assertEqual(self.sp.compute_dim_target(30, 4095), 30)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            bl = Path(tmp) / "bl"
+            rt.mkdir()
+            bl.mkdir()
+            (bl / "max_brightness").write_text("4095\n", encoding="utf-8")
+            (bl / "brightness").write_text("1200\n", encoding="utf-8")
+            drm_dpms = Path(tmp) / "drm-dpms"
+            drm_dpms.write_text("On\n", encoding="utf-8")
+            uptime = Path(tmp) / "uptime"
+            uptime.write_text("200.0 400.0\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                XDG_RUNTIME_DIR=str(rt),
+                TB323FU_BACKLIGHT_DIR=str(bl),
+                TB323FU_DRM_DPMS_FILE=str(drm_dpms),
+                TB323FU_UPTIME_FILE=str(uptime),
+                TB323FU_DRY_RUN="1",
+            )
+            script = str(BIN / "tb323fu-screen-power")
+
+            # dim -> undim saves and restores original brightness 1200
+            out_dim = subprocess.check_output([script, "dim"], env=env, text=True)
+            self.assertIn("fade:1200->420:", out_dim)
+            self.assertTrue((rt / "tb323fu-dim-active").exists())
+            self.assertEqual((rt / "tb323fu-saved-brightness").read_text(encoding="utf-8").strip(), "1200")
+            (bl / "brightness").write_text("420\n", encoding="utf-8")
+
+            out_undim = subprocess.check_output([script, "undim"], env=env, text=True)
+            self.assertIn("fade:420->1200:", out_undim)
+            self.assertFalse((rt / "tb323fu-dim-active").exists())
+
+            # dim -> blank preserves pre-dim 1200 and clears dim flag
+            (bl / "brightness").write_text("1200\n", encoding="utf-8")
+            subprocess.check_output([script, "dim"], env=env, text=True)
+            (bl / "brightness").write_text("420\n", encoding="utf-8")
+            out_blank = subprocess.check_output([script, "blank"], env=env, text=True)
+            self.assertIn("fade:420->0:", out_blank)
+            self.assertIn("dpms:disable", out_blank)
+            self.assertFalse((rt / "tb323fu-dim-active").exists())
+            self.assertEqual((rt / "tb323fu-saved-brightness").read_text(encoding="utf-8").strip(), "1200")
+
+            # undim while blanked does nothing
+            (bl / "brightness").write_text("0\n", encoding="utf-8")
+            drm_dpms.write_text("Off\n", encoding="utf-8")
+            (rt / "tb323fu-dim-active").write_text("1\n", encoding="utf-8")
+            out_skip = subprocess.check_output([script, "undim"], env=env, text=True)
+            self.assertIn("undim-skipped-dark", out_skip)
+            self.assertFalse((rt / "tb323fu-dim-active").exists())
+
+            # wake after dim->blank restores pre-dim 1200
+            out_wake = subprocess.check_output([script, "wake"], env=env, text=True)
+            self.assertIn("fade:0->1200:", out_wake)
 
     def test_doubletap_detector_sequences(self):
         def down(det, t_down, x, y, tid):

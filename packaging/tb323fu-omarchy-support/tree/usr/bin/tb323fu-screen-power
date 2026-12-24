@@ -6,6 +6,8 @@ Subcommands:
   sleep          Fade backlight out immediately, lock asynchronously, DPMS off, schedule suspend
   sleep-now      Same as sleep, but enter s2idle suspend immediately after DPMS off
   blank          Fade backlight out, ensure lock screen, DPMS off (stay awake)
+  dim            Smoothly dim backlight while preserving pre-dim brightness
+  undim          Smoothly restore pre-dim brightness if panel is still lit
   wake           Cancel pending suspend, DPMS on at brightness=0, settle, fade in (locked)
   lock-wake      Like wake, called by LockView; ignores spurious events right after darkening
   after-resume   Same as wake, plus always stamps resume debounce timestamps
@@ -143,6 +145,16 @@ def write_text_atomic(path, text):
 
 def min_floor(max_b):
     return max(120, int(max_b * 0.03))
+
+
+def compute_dim_target(current, max_b):
+    """Compute a dimmer brightness target without brightening an already dim panel."""
+    if not current or current <= 0:
+        return 0
+    floor = min_floor(max_b)
+    if current <= floor:
+        return max(40, int(round(current * 0.5))) if current > 40 else int(current)
+    return min(int(current), max(floor, int(round(current * 0.35))))
 
 
 def read_max_brightness():
@@ -367,7 +379,13 @@ def is_debounced(rt, now_wall=None, now_mono=None):
 
 
 def clear_idle_flags(rt):
-    for name in ("tb323fu-screen-dark", "tb323fu-lock-confirmed", "tb323fu-idle-dpms-off", "tb323fu-idle-dimmed"):
+    for name in (
+        "tb323fu-screen-dark",
+        "tb323fu-lock-confirmed",
+        "tb323fu-dim-active",
+        "tb323fu-idle-dpms-off",
+        "tb323fu-idle-dimmed",
+    ):
         try:
             (rt / name).unlink()
         except FileNotFoundError:
@@ -441,9 +459,57 @@ def do_suspend_after(rt, delay_s):
         subprocess.run(["systemctl", "suspend"], check=False)
 
 
+def do_dim(rt, dry_events=None):
+    dark_flag = rt / "tb323fu-screen-dark"
+    dim_flag = rt / "tb323fu-dim-active"
+    save_file = rt / "tb323fu-saved-brightness"
+    if dark_flag.exists() or not query_dpms():
+        return
+    max_b = read_max_brightness()
+    cur_b = read_brightness()
+    if cur_b <= 0:
+        return
+    if not dim_flag.exists():
+        save_brightness_if_lit(cur_b, max_b, save_file)
+    target = compute_dim_target(cur_b, max_b)
+    write_text_atomic(dim_flag, "1\n")
+    if target < cur_b:
+        fade_backlight(cur_b, target, 180, 16, fade_out_curve, max_b, dry_events=dry_events)
+    elif dry_events is not None:
+        dry_events.append(f"dim-noop:{cur_b}")
+
+
+def do_undim(rt, dry_events=None):
+    dark_flag = rt / "tb323fu-screen-dark"
+    dim_flag = rt / "tb323fu-dim-active"
+    save_file = rt / "tb323fu-saved-brightness"
+    if not dim_flag.exists():
+        return
+    if dark_flag.exists() or not query_dpms() or read_brightness() <= 0:
+        try:
+            dim_flag.unlink()
+        except FileNotFoundError:
+            pass
+        if dry_events is not None:
+            dry_events.append("undim-skipped-dark")
+        return
+    max_b = read_max_brightness()
+    cur_b = read_brightness()
+    target = load_saved_brightness(max_b, save_file)
+    try:
+        dim_flag.unlink()
+    except FileNotFoundError:
+        pass
+    if target > cur_b:
+        fade_backlight(cur_b, target, 140, 14, fade_in_curve, max_b, dry_events=dry_events)
+    elif dry_events is not None:
+        dry_events.append(f"undim-noop:{cur_b}")
+
+
 def do_darken(rt, suspend=False, immediate_suspend=False, dry_events=None):
     dark_flag = rt / "tb323fu-screen-dark"
     lock_flag = rt / "tb323fu-lock-confirmed"
+    dim_flag = rt / "tb323fu-dim-active"
     save_file = rt / "tb323fu-saved-brightness"
     max_b = read_max_brightness()
     cur_b = read_brightness()
@@ -462,9 +528,10 @@ def do_darken(rt, suspend=False, immediate_suspend=False, dry_events=None):
                 schedule_suspend(rt, _suspend_delay_s(), dry_events=dry_events)
         return
 
-    # 1) Save brightness and kick off lock asynchronously so fade starts on frame 0.
+    # 1) Save brightness (preserve pre-dim value if already dimmed) and kick off lock asynchronously.
     stamp_darken_mono(rt)
-    save_brightness_if_lit(cur_b, max_b, save_file)
+    if not (dim_flag.exists() and save_file.exists()):
+        save_brightness_if_lit(cur_b, max_b, save_file)
     trigger_lock_async(dry_events=dry_events)
 
     # 2) Immediately fade backlight to 0 over 150ms.
@@ -474,6 +541,10 @@ def do_darken(rt, suspend=False, immediate_suspend=False, dry_events=None):
         write_brightness(0, max_b=max_b, dry_events=dry_events)
 
     write_text_atomic(dark_flag, "1\n")
+    try:
+        dim_flag.unlink()
+    except FileNotFoundError:
+        pass
 
     # 3) Panel is already black; confirm lock security before powering down DPMS.
     secure = True
@@ -572,6 +643,8 @@ def main(argv=None):
         "sleep",
         "sleep-now",
         "blank",
+        "dim",
+        "undim",
         "wake",
         "lock-wake",
         "after-resume",
@@ -582,7 +655,7 @@ def main(argv=None):
     )
     if not args or args[0] not in valid:
         print(
-            "Usage: tb323fu-screen-power {sleep|sleep-now|blank|wake|lock-wake|after-resume|before-sleep|toggle|ensure-lit}",
+            "Usage: tb323fu-screen-power {sleep|sleep-now|blank|dim|undim|wake|lock-wake|after-resume|before-sleep|toggle|ensure-lit}",
             file=sys.stderr,
         )
         return 2
@@ -624,6 +697,10 @@ def main(argv=None):
             do_darken(rt, suspend=True, immediate_suspend=True, dry_events=dry_events)
         elif cmd == "blank":
             do_darken(rt, suspend=False, immediate_suspend=False, dry_events=dry_events)
+        elif cmd == "dim":
+            do_dim(rt, dry_events=dry_events)
+        elif cmd == "undim":
+            do_undim(rt, dry_events=dry_events)
         elif cmd == "before-sleep":
             do_darken(rt, suspend=False, immediate_suspend=False, dry_events=dry_events)
             stamp_sleep_mono(rt)

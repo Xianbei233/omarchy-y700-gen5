@@ -44,7 +44,7 @@
   - 配合 `~/.config/fcitx5/conf/waylandim.conf` 的 `PreferKeyEvent=False`（使 `fcitx5` `waylandim` 经 `zwp_input_method_v2.commit_string()` 正确提交大写与符号），`Ctrl`/`Alt` 组合键通过 `wtype` 发送真实 Wayland 修饰键。
   - 兼容 Fcitx5 拼音与 `fcitx5-rime`（含万象拼音 `rime-wanxiang` + `wanxiang-lts-zh-hans.gram`），候选词单次渲染上限 40 条以避免 ~200 条扁平列表造成卡顿。
   - 由 `tb323fu-osk-watcher` 检测外接物理键盘插拔自动管理；手动开关优先级高于自动逻辑。
-- 空闲与电源键管理：`/etc/tb323fu/hypridle.conf` 经 `tb323fu-idle-action` 执行 `120s` 调暗 → `180s` DPMS 关屏 → `300s` `s2idle` 挂起，并尊重 Omarchy `stay-awake` 开关及应用防休眠抑制器；`XF86PowerOff` 经 `tb323fu-power-button` 绑定短按熄屏/唤醒，并由 `tb323fu-resume-stamp`（`systemd-sleep` `post` 钩子）、`tb323fu-idle-action post-resume` 与单调时钟构成三重唤醒防抖。
+- **空闲与电源键管理**：`/etc/tb323fu/hypridle.conf` 经 `tb323fu-idle-action` 将 `120s` 调暗 → `180s` 自动锁屏并关屏 → `300s` `s2idle` 挂起全部路由至 `tb323fu-screen-power`（`dim` / `undim` 保留调暗前的原始亮度，尊重 Omarchy `stay-awake` 开关及应用防休眠抑制器，且 `180s` 关屏后不绑定 `on-resume`，仅双击或电源键唤醒至锁屏）；`XF86PowerOff` 经 `tb323fu-screen-power toggle` 绑定短按熄屏/唤醒，并由 `tb323fu-resume-stamp`（`systemd-sleep` `post` 钩子）、`tb323fu-screen-power after-resume` 与单调时钟构成三重唤醒防抖。
 - USB 网卡直连：`etc/systemd/network/70-tb323fu-usb0.network` 在 `usb0` 上运行 `192.168.7.2/24` DHCP（`EmitDNS=no`、`EmitRouter=no`），配合 `etc/NetworkManager/conf.d/tb323fu-usb0.conf` 避免 NetworkManager 抢管。
 - 可选边缘/三指手势通过 `tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
 - Chrome 包装器 `/usr/bin/tb323fu-google-chrome` 保持单命令 `Exec=` 形式，兼容 `omarchy-launch-browser` / `omarchy-launch-webapp` 解析；默认注入 Wayland 原生、触控与 Wayland IME 参数，Adreno 840 若出现局部花屏可在 `/etc/tb323fu/chrome.conf` 开启 `ENABLE_FD_FLUSH=1`。

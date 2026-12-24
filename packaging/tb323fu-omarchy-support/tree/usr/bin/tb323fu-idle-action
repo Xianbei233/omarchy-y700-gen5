@@ -42,12 +42,12 @@ case "$ACTION" in
     fi
     mkdir -p "$RUNTIME_DIR"
     touch "$DIM_FLAG"
-    run_or_print "dim" brightnessctl -s set 15%
+    run_or_print "dim" /usr/bin/tb323fu-screen-power dim
     ;;
   undim)
     if [ -f "$DIM_FLAG" ]; then
       rm -f "$DIM_FLAG"
-      run_or_print "undim" brightnessctl -r
+      run_or_print "undim" /usr/bin/tb323fu-screen-power undim
     fi
     ;;
   dpms-off)
@@ -56,6 +56,7 @@ case "$ACTION" in
     fi
     mkdir -p "$RUNTIME_DIR"
     touch "$DPMS_FLAG"
+    # Smoothly fades out, locks session, and turns off display (DPMS off).
     run_or_print "dpms-off" /usr/bin/tb323fu-screen-power blank
     ;;
   dpms-on)
@@ -68,7 +69,7 @@ case "$ACTION" in
     if is_inhibited; then
       exit 0
     fi
-    run_or_print "suspend" systemctl suspend
+    run_or_print "suspend" /usr/bin/tb323fu-screen-power sleep-now
     ;;
   post-resume)
     mkdir -p "$RUNTIME_DIR"
