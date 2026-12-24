@@ -83,18 +83,6 @@ if ra_fh then
   end
 end
 
--- Pure wl_touch delivery for focused Wayland windows/popups (loaded BEFORE hyprgrass
--- so its PRE touch.down listener suppresses hyprgrass's refocus() pointer synthesis
--- that otherwise dismisses Chromium selection handles and Copy menu).
-local touch_popup_so = "/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so"
-local tp_fh = io.open(touch_popup_so, "r")
-if tp_fh then
-  tp_fh:close()
-  if hl.plugin and type(hl.plugin.load) == "function" then
-    hl.plugin.load(touch_popup_so)
-  end
-end
-
 -- Native Hyprland touchscreen gestures via hyprgrass-0.57 (optional).
 -- Keeps native 1-finger browser/app scrolling intact (do NOT load hypr-osk).
 local hyprgrass_so = "/usr/lib/tb323fu-omarchy/hyprgrass.so"
@@ -225,9 +213,18 @@ if hl.plugin and hl.plugin.hyprgrass then
   })
 end
 
--- Re-arm tb323fu-touch-popup post-delivery listeners AFTER hyprgrass registers its
--- touch handlers so pre-listener suppresses hyprgrass's refocus() pointer synthesis
--- while gestures still run before pure wl_touch delivery.
+-- Pure wl_touch delivery for focused Wayland windows/popups (loaded AFTER hyprgrass
+-- so gestures run before pure wl_touch delivery; its input.mouse.move guard is
+-- load-order independent and blocks hyprgrass's refocus() pointer synthesis when
+-- m_lastInputTouch is set, while m_touchData sync keeps hyprgrass onTouchUp clean).
+local touch_popup_so = "/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so"
+local tp_fh = io.open(touch_popup_so, "r")
+if tp_fh then
+  tp_fh:close()
+  if hl.plugin and type(hl.plugin.load) == "function" then
+    hl.plugin.load(touch_popup_so)
+  end
+end
 if hl.plugin and hl.plugin.tb323fu_touch_popup and type(hl.plugin.tb323fu_touch_popup.arm_post) == "function" then
   hl.plugin.tb323fu_touch_popup.arm_post()
 end
