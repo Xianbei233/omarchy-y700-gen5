@@ -327,9 +327,15 @@ class TestChromeAndSwitchWrappers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "chrome.conf"
             conf.write_text("ENABLE_FD_FLUSH=1\nENABLE_VAAPI=1\n", encoding="utf-8")
+            flags_conf = Path(tmp) / "chrome-flags.conf"
+            flags_conf.write_text(
+                "# user flags\n--enable-features=OverlayScrollbar,VaapiVideoDecoder\n",
+                encoding="utf-8",
+            )
             env = dict(
                 os.environ,
                 TB323FU_CHROME_CONF=str(conf),
+                TB323FU_CHROME_FLAGS_CONF=str(flags_conf),
                 TB323FU_CHROME_PRINT="1",
             )
             out = subprocess.check_output(
@@ -339,9 +345,20 @@ class TestChromeAndSwitchWrappers(unittest.TestCase):
             )
             self.assertIn("FD_MESA_DEBUG=flush", out)
             self.assertIn("--touch-events=enabled", out)
+            self.assertIn("--touch-selection-strategy=direction", out)
             self.assertIn("--enable-wayland-ime", out)
             self.assertIn("--ozone-platform=wayland", out)
-            self.assertIn("VaapiVideoDecoder", out)
+            feat_lines = [line for line in out.splitlines() if line.startswith("--enable-features=")]
+            self.assertEqual(len(feat_lines), 1)
+            feats = feat_lines[0].split("=", 1)[1].split(",")
+            for expected in (
+                "OverlayScrollbar",
+                "TouchTextEditingRedesign",
+                "LongPressLinkSelectText",
+                "VaapiVideoDecoder",
+            ):
+                self.assertIn(expected, feats)
+            self.assertEqual(feats.count("VaapiVideoDecoder"), 1)
             self.assertIn("--app=https://example.com", out)
 
     def test_switch_to_android_refuses_missing_or_bad_hash(self):
@@ -832,9 +849,10 @@ class TestTrackpadAndRightClick(unittest.TestCase):
 
         self.assertTrue(self.rc.point_in_rect(100, 200, (50, 150, 100, 100)))
         self.assertFalse(self.rc.point_in_rect(200, 200, (50, 150, 100, 100)))
-        self.assertTrue(self.rc.should_skip_window_class("google-chrome"))
-        self.assertTrue(self.rc.should_skip_window_class("Firefox"))
-        self.assertFalse(self.rc.should_skip_window_class("foot"))
+        self.assertFalse(self.rc.CHROMIUM_LONGPRESS)
+        self.assertFalse(self.rc.should_skip_window_class("google-chrome"))
+        self.assertTrue(self.rc.should_skip_window_class("Firefox", skip_list=("firefox",)))
+        self.assertFalse(self.rc.should_skip_window_class("foot", skip_list=("firefox",)))
 
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "tb323fu-osk.rect").write_text("10 20 300 200\n", encoding="utf-8")

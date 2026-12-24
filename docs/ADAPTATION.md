@@ -47,7 +47,7 @@
 - **空闲与电源键管理**：`/etc/tb323fu/hypridle.conf` 经 `tb323fu-idle-action` 将 `120s` 调暗 → `180s` 自动锁屏并关屏 → `300s` `s2idle` 挂起全部路由至 `tb323fu-screen-power`（`dim` / `undim` 保留调暗前的原始亮度，尊重 Omarchy `stay-awake` 开关及应用防休眠抑制器，且 `180s` 关屏后不绑定 `on-resume`，仅双击或电源键唤醒至锁屏）；`XF86PowerOff` 经 `tb323fu-screen-power toggle` 绑定短按熄屏/唤醒，并由 `tb323fu-resume-stamp`（`systemd-sleep` `post` 钩子）、`tb323fu-screen-power after-resume` 与单调时钟构成三重唤醒防抖。
 - USB 网卡直连：`etc/systemd/network/70-tb323fu-usb0.network` 在 `usb0` 上运行 `192.168.7.2/24` DHCP（`EmitDNS=no`、`EmitRouter=no`），配合 `etc/NetworkManager/conf.d/tb323fu-usb0.conf` 避免 NetworkManager 抢管。
 - 可选边缘/三指手势通过 `tb323fu-touch-gestures` 封装 `lisgd`（未安装时优雅退出）。
-- Chrome 包装器 `/usr/bin/tb323fu-google-chrome` 保持单命令 `Exec=` 形式，兼容 `omarchy-launch-browser` / `omarchy-launch-webapp` 解析；默认注入 Wayland 原生、触控与 Wayland IME 参数，Adreno 840 若出现局部花屏可在 `/etc/tb323fu/chrome.conf` 开启 `ENABLE_FD_FLUSH=1`。
+- Chrome 包装器 `/usr/bin/tb323fu-google-chrome` 保持单命令 `Exec=` 形式，兼容 `omarchy-launch-browser` / `omarchy-launch-webapp` 解析；默认注入 Wayland 原生、触控、Wayland IME 与 `--touch-selection-strategy=direction`，并合并 `chrome-flags.conf` 的 `--enable-features=`（避免覆盖 `OverlayScrollbar` 等选项），额外启用 `TouchTextEditingRedesign` 与 `LongPressLinkSelectText` 优化触屏选词复制；Adreno 840 若出现局部花屏可在 `/etc/tb323fu/chrome.conf` 开启 `ENABLE_FD_FLUSH=1`。
 
 ## 6. pacman 更新保护
 
@@ -63,7 +63,7 @@
 - **`tb323fu.switcher`**：卡片式多任务切换器（支持上滑关闭、长按分屏/移至独立工作区，底层由 `/usr/bin/tb323fu-window-action` 通过 Hyprland Lua IPC 执行）。
 - **`tb323fu-back-action`**：左右边缘内滑智能返回（优先收起 OSK → 隐藏已打开的快捷面板/切换器 → 发送 `Escape`）。
 - **`tb323fu-apply-omarchy-touch` + pacman Hook `95-tb323fu-omarchy-touch.hook`**：幂等修补 Omarchy 4.6.2 的 `/etc/pam.d/omarchy-lock-password`、锁屏内嵌双模触屏键盘 `TouchKeypad.qml`（`ABC` 全键盘 + `123`/符号键盘）、Polkit 虚拟键盘兼容、通知横幅滑动关闭与常驻 `✕`、`notifications forget` IPC 及菜单右滑返回。
-- **Chromium 长按右键**：并入 `tb323fu-two-finger-rightclick`，在 Chromium/Chrome/Brave 及其 WebApp 上单指原地长按 500 ms 松手后触发右键菜单（自动跳过覆盖层与 Firefox）。
+- **Chromium 长按右键（默认关闭，按需开启）**：并入 `tb323fu-two-finger-rightclick`，默认 `CHROMIUM_LONGPRESS=0` 以免抢占浏览器原生长按选词/复制手柄；双指轻点右键默认在浏览器内也生效（可通过 `TWO_FINGER_SKIP_CLASSES` 排除）。如需在浏览器内恢复单指原地长按 500 ms 右键，可设置环境变量 `CHROMIUM_LONGPRESS=1`。
 
 ## 8. 平滑熄屏/亮屏、自动锁屏、双击唤醒与旋转动画
 

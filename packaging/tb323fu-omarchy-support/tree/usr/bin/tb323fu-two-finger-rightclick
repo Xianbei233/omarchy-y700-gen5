@@ -7,9 +7,11 @@ and omamobile/omamobile (omamobile-longpress-menu, MIT).
 Passively reads the direct-input touchscreen (never calls EVIOCGRAB) and emits a
 right-click via an absolute uinput pointer after transforming coordinates for the
 current Hyprland output rotation:
-  1. Two-finger tap on non-browser windows (skips OSK/trackpad excluded rects).
-  2. Optional single-finger hold-and-lift (>= 500 ms, still) on Chromium-family
-     browsers and Chromium/Brave/Chrome webapps, guarded against overlay layers.
+  1. Two-finger tap across windows (skips OSK/trackpad excluded rects and any
+     comma-separated window classes listed in TWO_FINGER_SKIP_CLASSES).
+  2. Optional opt-in (CHROMIUM_LONGPRESS=1) single-finger hold-and-lift
+     (>= 500 ms, still) on Chromium-family browsers and webapps, guarded against
+     overlay layers. Disabled by default so browser touch text selection works.
 """
 
 import glob
@@ -26,7 +28,7 @@ TAP_MAX_DURATION = int(os.environ.get("TAP_MAX_DURATION_MS", "350")) / 1000.0
 SECOND_FINGER_WINDOW = int(os.environ.get("SECOND_FINGER_WINDOW_MS", "150")) / 1000.0
 MOVE_FUZZ_PERCENT = float(os.environ.get("MOVE_FUZZ_PERCENT", "3.0"))
 
-CHROMIUM_LONGPRESS = os.environ.get("CHROMIUM_LONGPRESS", "1") == "1"
+CHROMIUM_LONGPRESS = os.environ.get("CHROMIUM_LONGPRESS", "0") == "1"
 LONGPRESS_HOLD_S = int(os.environ.get("LONGPRESS_HOLD_MS", "500")) / 1000.0
 LONGPRESS_SLOP_PERCENT = float(os.environ.get("LONGPRESS_SLOP_PERCENT", "3.0"))
 
@@ -46,14 +48,10 @@ LAYERS_LUA = (
     'l.keyboard_interactivity,l.x,l.y,l.w,l.h},"|") end end return table.concat(o,"\\n")'
 )
 
-NATIVE_GESTURE_APPS = (
-    "chromium",
-    "chrome",
-    "firefox",
-    "brave",
-    "vivaldi",
-    "opera",
-    "microsoft-edge",
+NATIVE_GESTURE_APPS = tuple(
+    tok.strip().lower()
+    for tok in os.environ.get("TWO_FINGER_SKIP_CLASSES", "").split(",")
+    if tok.strip()
 )
 
 ABS_RANGE_MAX = 65535

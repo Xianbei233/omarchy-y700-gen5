@@ -3,6 +3,7 @@
 # Single-token Google Chrome launcher wrapper for TB323FU (Adreno 840 / Wayland).
 # Compatible with Omarchy's omarchy-launch-browser / omarchy-launch-webapp Exec= parsing.
 CONF="${TB323FU_CHROME_CONF:-/etc/tb323fu/chrome.conf}"
+CHROME_FLAGS_CONF="${TB323FU_CHROME_FLAGS_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/chrome-flags.conf}"
 REAL_CHROME="${TB323FU_CHROME_REAL:-/usr/bin/google-chrome-stable}"
 
 ENABLE_FD_FLUSH=0
@@ -16,15 +17,49 @@ if [ "$ENABLE_FD_FLUSH" = "1" ]; then
   export FD_MESA_DEBUG="${FD_MESA_DEBUG:+${FD_MESA_DEBUG},}flush"
 fi
 
+merge_features() {
+  raw="$1"
+  out=""
+  old_ifs=$IFS
+  IFS=','
+  for feat in $raw; do
+    feat=$(printf '%s' "$feat" | tr -d '[:space:]')
+    [ -n "$feat" ] || continue
+    case ",$out," in
+      *,"$feat",*) ;;
+      *) out="${out:+$out,}$feat" ;;
+    esac
+  done
+  IFS=$old_ifs
+  printf '%s' "$out"
+}
+
+EXISTING_FEATURES=""
+if [ -r "$CHROME_FLAGS_CONF" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      \#*|"") continue ;;
+      --enable-features=*)
+        val=${line#--enable-features=}
+        EXISTING_FEATURES="${EXISTING_FEATURES:+$EXISTING_FEATURES,}$val"
+        ;;
+    esac
+  done < "$CHROME_FLAGS_CONF"
+fi
+
+EXTRA_FEATURES="TouchTextEditingRedesign,LongPressLinkSelectText"
+if [ "$ENABLE_VAAPI" = "1" ]; then
+  EXTRA_FEATURES="$EXTRA_FEATURES,VaapiVideoDecoder,VaapiIgnoreDriverChecks"
+fi
+MERGED_FEATURES=$(merge_features "${EXISTING_FEATURES:+$EXISTING_FEATURES,}$EXTRA_FEATURES")
+
 set -- \
   --ozone-platform=wayland \
   --enable-wayland-ime \
   --touch-events=enabled \
+  --touch-selection-strategy=direction \
+  --enable-features="$MERGED_FEATURES" \
   "$@"
-
-if [ "$ENABLE_VAAPI" = "1" ]; then
-  set -- --enable-features=VaapiVideoDecoder,VaapiIgnoreDriverChecks "$@"
-fi
 
 if [ "${TB323FU_CHROME_PRINT:-0}" = "1" ]; then
   printf 'FD_MESA_DEBUG=%s\n' "${FD_MESA_DEBUG:-}"
