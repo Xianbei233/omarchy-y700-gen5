@@ -83,3 +83,13 @@
   - 双击熄屏：通过 `tb323fu-apply-omarchy-touch` 修补桌面 `Background.qml`、状态栏空白处 `Bar.qml` 及锁屏背景 `LockView.qml`，使用面向触控的 `onPressed` 双击判定（`<= 380 ms` 间隔、`<= 56 px` 逻辑漂移，第二下落指即触发 `tb323fu-screen-power sleep`），并把锁屏空闲熄屏时间调整为 `12 s`。
 - **原生 120 FPS 旋转动画插件（`tools/rotanim/tb323fu-rotanim.cpp` + `tools/build-rotanim.sh`）**：通过 Hyprland 0.57.2 的 `Event::bus()->m_events.render.{pre,stage}` 在 `RENDER_LAST_MOMENT` 入队自定义 `CRotAnimPassElement`（`EK_CUSTOM`、`undiscardable`、`disableSimplification`），确保在 `CRenderPass::render()` **末尾**覆盖所有窗口与图层绘制；旋转前保留全分辨率 `mainFB` 快照，按背景/状态栏重排就绪情况智能保持 `110–360 ms`，再按 Android 曲线（`283 ms` / `383 ms` `(0.2, 0, 0, 1)` 旋转 + `130 ms` `(0.57, 0, 0.71, 0.43)` 淡出）完成交叉渐变；同时修补 `BackgroundMedia.qml` 保留 `heldDecodeSize` 与 `retainWhileLoading: true` 防止壁纸闪黑。
 - **官方电池插件修复（`omarchy-battery-status` 幂等补丁）**：针对 `qcom-battmgr-bat` 的 `power_now=0`、空 `charge_full`/`charge_full_design` 问题，改用 `current_now * voltage_now` 实时功率，按 `charge_counter / percentage` 与标称电压（`voltage_max >= 4.45V` 取 `3.89V`）推算 `Wh` 容量及剩余时间，支持 `USB`/`Wireless` 充电器在线检测（跳过 `scope=Device`），并回退读取 `state_of_health` 作为健康度。
+
+## 9. 静态功耗分析与已落地优化
+
+实机纯电池静置对照（未插电，电量 `62–63%`，亮度 `532/4095 ≈ 13%`，`power-saver` 档位）：
+
+- **基线与物理下限**：Chrome 静态页前台时为 **`2.02 W`**；切至空白桌面稳定进入动态 `30 Hz`（`msm.idle_refresh_policy=2`）后降至 **`1.92 W`**（`msm_mdss` `8.2 → 0.0/s`、`gpu-irq` `10.8 → 0.3/s`）。将背光从 `532` 降至 `120` 时功耗由 `1.974 W` 降至 **`1.576 W`**（差值 `~0.40 W`），说明 8.8 英寸 `3040×1904` LTPS 面板背光与显示管线是主要静态构成，且 `cpuidle_psci_domain.allow_cluster_off=0` 为上游防运行时重启稳定性补丁，不可移除。
+- **Wi-Fi 7 电池态节能**：`tb323fu-apply-omarchy-touch` 幂等修补 `/usr/bin/omarchy-network-wifi-powersave`，将本机 `ath12k_wifi7_pci:0x17cb:0x110e` 加入电池态白名单（实测 `power_save on` 下 ping 网关 `2.6–5.3 ms`、均值 `3.53 ms`、0% 丢包）。
+- **零轮询事件驱动 `tb323fu-osk-watcher`**：改用 `udevadm monitor --udev --subsystem-match=input` 与纯 shell 大小写匹配，彻底消除原每 2 秒遍历 `/sys/class/input` 并反复 `fork tr` 的开销（唤醒由 `14.6–18.1 ctx/s` 降至 **`0.0 ctx/s`**）。
+- **锁方向 / 熄屏释放加速度计**：`tb323fu-hypr-autorotate` 仅在未锁方向且屏幕点亮时持有 `ClaimAccelerometer()`；`tb323fu-autorotate-toggle`（锁定与解锁两端）和 `tb323fu-screen-power`（熄屏与亮屏）通过 `SIGUSR1` 触发释放/重订阅。实测释放后 `iio-sensor-proxy` 由 **`29.8 → 0.0 ctx/s`**、`ipcc_0` 由 **`65.6 → 25.1/s`**、`smp2p-adsp` 由 **`10.0 → 0.0/s`**。
+- **显示降刷、合成与频限**：`hypr-tablet.lua` 关闭不透明主题下无收益的 `decoration.blur.enabled`；`/etc/modprobe.d/99-tb323fu-usb-autosuspend.conf` 将 `usbcore.autosuspend` 由桌面默认 `-1` 覆写为 `2`；实机 `tb323fu-helperd` 启用 `refresh idle 500 1500` 与 `power-saver` CPU 上限（小核 `384..1900 MHz`、大核 `768..2400 MHz`）。未在无连接时强制关闭 USB developer gadget（`tb323fu-ctl usb dev off` 未能使 `a600000.usb` / `88e8000.phy` 挂起，保持调试可用）。

@@ -236,6 +236,33 @@ class TestAutorotate(unittest.TestCase):
         self.assertIn("omarchy-monitor-modeless.lock", src)
         self.assertIn("configreloaded>>", src)
 
+    def test_should_hold_accelerometer_and_toggle_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_p = Path(tmp) / "tb323fu-autorotate-locked"
+            dark_p = Path(tmp) / "tb323fu-screen-dark"
+            self.assertTrue(self.mod.should_hold_accelerometer(lock_p, dark_p))
+            lock_p.touch()
+            self.assertFalse(self.mod.should_hold_accelerometer(lock_p, dark_p))
+            lock_p.unlink()
+            dark_p.touch()
+            self.assertFalse(self.mod.should_hold_accelerometer(lock_p, dark_p))
+            lock_p.touch()
+            self.assertFalse(self.mod.should_hold_accelerometer(lock_p, dark_p))
+
+        toggle_src = (BIN / "tb323fu-autorotate-toggle").read_text(encoding="utf-8")
+        # SIGUSR1 must be sent outside the if/else so both lock and unlock notify autorotate.
+        self.assertIn("kill -USR1", toggle_src.split("\nfi\n", 1)[1])
+
+    def test_osk_watcher_event_driven_and_usb_autosuspend(self):
+        watcher = (BIN / "tb323fu-osk-watcher").read_text(encoding="utf-8")
+        self.assertIn("udevadm monitor --udev --subsystem-match=input", watcher)
+        self.assertNotIn("tr '[:upper:]' '[:lower:]'", watcher)
+        usb_conf = (TREE / "etc" / "modprobe.d" / "99-tb323fu-usb-autosuspend.conf").read_text(encoding="utf-8")
+        self.assertIn("options usbcore autosuspend=2", usb_conf)
+        lua = (TREE / "usr" / "share" / "tb323fu-omarchy" / "hypr-tablet.lua").read_text(encoding="utf-8")
+        self.assertIn("blur = {", lua)
+        self.assertIn("enabled = false", lua)
+
     def test_logical_monitor_size_and_compact_bar_sync(self):
         self.assertEqual(self.mod.logical_monitor_size(1904, 3040, 3.2, 0), (595, 950))
         self.assertEqual(self.mod.logical_monitor_size(1904, 3040, 3.2, 3), (950, 595))
@@ -1272,6 +1299,13 @@ class TestOmamobilePorts(unittest.TestCase):
                     "      sourceSize.width: root.constrainDecode ? root.decodeSize.width : (root.version > 0 ? width : 0)\n"
                     "      sourceSize.height: root.constrainDecode ? root.decodeSize.height : (root.version > 0 ? height : 0)\n"
                 ),
+                "usr/bin/omarchy-network-wifi-powersave": (
+                    "    ath11k_pci:0x17cb:0x1103 | \\\n"
+                    "    ath12k_pci:0x17cb:0x1112 | \\\n"
+                    "    ath12k:0x17cb:0x1112 | \\\n"
+                    "    ath12k_wifi7_pci:0x17cb:0x1112)\n"
+                    "      return 0\n"
+                ),
             }
             originals = {}
             for rel, content in files.items():
@@ -1283,7 +1317,7 @@ class TestOmamobilePorts(unittest.TestCase):
             kp_src = TREE / "usr" / "share" / "tb323fu-omarchy" / "lock" / "TouchKeypad.qml"
             rep1 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
             self.assertEqual(rep1["warnings"], [])
-            self.assertEqual(len(rep1["applied"]), 26)
+            self.assertEqual(len(rep1["applied"]), 27)
             self.assertTrue((root / "etc/pam.d/omarchy-lock-password").is_file())
             self.assertTrue((root / "usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml").is_file())
 
@@ -1291,7 +1325,7 @@ class TestOmamobilePorts(unittest.TestCase):
             rep2 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
             self.assertEqual(rep2["applied"], [])
             self.assertEqual(rep2["warnings"], [])
-            self.assertEqual(len(rep2["already"]), 26)
+            self.assertEqual(len(rep2["already"]), 27)
 
             # Check passes with 0 missing.
             chk = self.patcher.run_patcher(root_dir=root, mode="check", keypad_source=kp_src)

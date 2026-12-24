@@ -378,6 +378,18 @@ def is_debounced(rt, now_wall=None, now_mono=None):
     return False
 
 
+def notify_autorotate(rt, dry_events=None):
+    """Signal tb323fu-hypr-autorotate to release/reclaim accelerometer on screen dark/wake."""
+    if dry_events is not None:
+        return
+    pid = read_int(rt / "tb323fu-hypr-autorotate.pid")
+    if pid and pid > 0:
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except OSError:
+            pass
+
+
 def clear_idle_flags(rt):
     for name in (
         "tb323fu-screen-dark",
@@ -541,6 +553,7 @@ def do_darken(rt, suspend=False, immediate_suspend=False, dry_events=None):
         write_brightness(0, max_b=max_b, dry_events=dry_events)
 
     write_text_atomic(dark_flag, "1\n")
+    notify_autorotate(rt, dry_events=dry_events)
     try:
         dim_flag.unlink()
     except FileNotFoundError:
@@ -617,6 +630,7 @@ def do_wake(rt, is_resume=False, from_lock_ui=False, dry_events=None):
     target = load_saved_brightness(max_b, save_file)
     fade_backlight(0, target, _fade_in_ms(), 22, fade_in_curve, max_b, dry_events=dry_events)
     clear_idle_flags(rt)
+    notify_autorotate(rt, dry_events=dry_events)
 
 
 def do_ensure_lit(rt, dry_events=None):

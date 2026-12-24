@@ -109,6 +109,17 @@ def lock_file_path():
     return runtime_dir() / "tb323fu-autorotate-locked"
 
 
+def screen_dark_path():
+    return runtime_dir() / "tb323fu-screen-dark"
+
+
+def should_hold_accelerometer(lock_path=None, dark_path=None):
+    """Hold SensorProxy accelerometer claim only while unlocked and screen is lit."""
+    lp = Path(lock_path) if lock_path is not None else lock_file_path()
+    dp = Path(dark_path) if dark_path is not None else screen_dark_path()
+    return (not lp.exists()) and (not dp.exists())
+
+
 def pid_file_path():
     return runtime_dir() / "tb323fu-hypr-autorotate.pid"
 
@@ -566,7 +577,7 @@ def run_daemon(cfg):
 
     def verify_sensor_streaming():
         state["verify_source"] = None
-        if not proxy.get_name_owner():
+        if not should_hold_accelerometer() or not proxy.get_name_owner():
             return False
         has_accel, orient, tilt = fetch_live_sensor_state()
         if not is_sensor_reading_stalled(has_accel, orient, tilt):
@@ -600,6 +611,8 @@ def run_daemon(cfg):
         state["verify_source"] = GLib.timeout_add(delay_ms, verify_sensor_streaming)
 
     def claim_accelerometer(force_reclaim=False):
+        if not should_hold_accelerometer():
+            return False
         owner = proxy.get_name_owner()
         if not owner:
             return False
@@ -730,8 +743,27 @@ def run_daemon(cfg):
             pass
         return False
 
+    def sync_accelerometer_claim(force_apply=False):
+        if not should_hold_accelerometer():
+            cancel_claim_timers()
+            if state["pending_source"] is not None:
+                GLib.source_remove(state["pending_source"])
+                state["pending_source"] = None
+            if state["claimed_owner"] is not None:
+                release_accelerometer()
+                state["claimed_owner"] = None
+                state["reclaim_attempts"] = 0
+            return False
+        owner = proxy.get_name_owner()
+        if owner and state["claimed_owner"] != owner:
+            claim_accelerometer(force_reclaim=False)
+        read_current_and_apply(force=force_apply)
+        return False
+
     def on_owner_delay():
         state["owner_delay_source"] = None
+        if not should_hold_accelerometer():
+            return False
         owner = proxy.get_name_owner()
         if owner and state["claimed_owner"] != owner:
             claim_accelerometer(force_reclaim=False)
@@ -742,11 +774,13 @@ def run_daemon(cfg):
         state["last_transform"] = None
         state["claimed_owner"] = None
         state["reclaim_attempts"] = 0
-        if proxy.get_name_owner():
+        if proxy.get_name_owner() and should_hold_accelerometer():
             state["owner_delay_source"] = GLib.timeout_add(300, on_owner_delay)
 
     def on_g_properties_changed(_proxy, changed_variant, _invalidated):
         changed = changed_variant.unpack()
+        if not should_hold_accelerometer():
+            return
         if changed.get("HasAccelerometer") is True:
             if state["owner_delay_source"] is not None:
                 GLib.source_remove(state["owner_delay_source"])
@@ -769,10 +803,10 @@ def run_daemon(cfg):
     proxy.connect("notify::g-name-owner", on_name_owner)
     proxy.connect("g-properties-changed", on_g_properties_changed)
 
-    if proxy.get_name_owner():
+    if proxy.get_name_owner() and should_hold_accelerometer():
         claim_accelerometer(force_reclaim=False)
 
-    sig_handler = lambda: (read_current_and_apply(force=True) or True)
+    sig_handler = lambda: (sync_accelerometer_claim(force_apply=True) or True)
     try:
         gi.require_version("GLibUnix", "2.0")
         from gi.repository import GLibUnix
@@ -789,10 +823,7 @@ def run_daemon(cfg):
                 mon.get("width"), mon.get("height"), mon.get("scale", 2), mon.get("transform", 0)
             )
             sync_bar_layout_for_width(lw, cfg, dry_run=False)
-        owner = proxy.get_name_owner()
-        if owner and state["claimed_owner"] != owner:
-            claim_accelerometer(force_reclaim=False)
-        return read_current_and_apply()
+        return sync_accelerometer_claim(force_apply=False)
 
     GLib.timeout_add(1500, startup_check)
 

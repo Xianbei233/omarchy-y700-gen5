@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Watch external keyboard attach/detach on TB323FU and manage tb323fu-fcitx5-osk (fcitx5).
+# Uses udevadm monitor (zero idle wakeups) with a polling fallback if udevadm is unavailable.
 # Manual toggles via tb323fu-osk-toggle take priority until keyboard state changes.
 POLL_S=${TB323FU_OSK_POLL_S:-2}
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -25,12 +26,13 @@ start_osk() {
 keyboard_attached() {
   for n in "$SYS_INPUT_ROOT"/input*/name; do
     [ -r "$n" ] || continue
-    devname=$(tr '[:upper:]' '[:lower:]' < "$n" 2>/dev/null)
+    devname=
+    IFS= read -r devname < "$n" 2>/dev/null || continue
     case "$devname" in
-      ""|*gpio-keys*|*pmic_resin*|*pwrkey*|*"power button"*|*volume*|*headset*|*nvt*|*novatek*|*goodix*|*"lid switch"*|*hall*)
+      ""|*[Gg][Pp][Ii][Oo]-[Kk][Ee][Yy][Ss]*|*[Pp][Mm][Ii][Cc]_[Rr][Ee][Ss][Ii][Nn]*|*[Pp][Ww][Rr][Kk][Ee][Yy]*|*[Pp][Oo][Ww][Ee][Rr]\ [Bb][Uu][Tt][Tt][Oo][Nn]*|*[Vv][Oo][Ll][Uu][Mm][Ee]*|*[Hh][Ee][Aa][Dd][Ss][Ee][Tt]*|*[Nn][Vv][Tt]*|*[Nn][Oo][Vv][Aa][Tt][Ee][Kk]*|*[Gg][Oo][Oo][Dd][Ii][Xx]*|*[Ll][Ii][Dd]\ [Ss][Ww][Ii][Tt][Cc][Hh]*|*[Hh][Aa][Ll][Ll]*)
         continue
         ;;
-      *keyboard*|*kbd*)
+      *[Kk][Ee][Yy][Bb][Oo][Aa][Rr][Dd]*|*[Kk][Bb][Dd]*)
         dir=${n%/name}
         [ -r "$dir/capabilities/key" ] && return 0
         ;;
@@ -39,12 +41,7 @@ keyboard_attached() {
   return 1
 }
 
-# Disable squeekboard's GNOME a11y trigger so fcitx5 keeps zwp_input_method_v2.
-if command -v gsettings >/dev/null 2>&1; then
-  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled false >/dev/null 2>&1 || true
-fi
-
-while :; do
+sync_osk_state() {
   if keyboard_attached; then
     cur=attached
   else
@@ -65,5 +62,27 @@ while :; do
         ;;
     esac
   fi
-  sleep "$POLL_S"
-done
+}
+
+# Disable squeekboard's GNOME a11y trigger so fcitx5 keeps zwp_input_method_v2.
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled false >/dev/null 2>&1 || true
+fi
+
+if [ "${TB323FU_OSK_FORCE_POLL:-0}" != "1" ] && command -v udevadm >/dev/null 2>&1; then
+  {
+    printf '%s\n' "INIT"
+    udevadm monitor --udev --subsystem-match=input 2>/dev/null
+  } | while IFS= read -r line; do
+    case "$line" in
+      INIT|UDEV*" add "*|UDEV*" remove "*)
+        sync_osk_state
+        ;;
+    esac
+  done
+else
+  while :; do
+    sync_osk_state
+    sleep "$POLL_S"
+  done
+fi

@@ -68,6 +68,11 @@ hl.config({
     mouse_move_enables_dpms = false,
     key_press_enables_dpms = false,
   },
+  decoration = {
+    blur = {
+      enabled = false,
+    },
+  },
 })
 
 -- Disable Hyprland's instant DPMS alpha snap so tb323fu-screen-power owns smooth backlight fades.

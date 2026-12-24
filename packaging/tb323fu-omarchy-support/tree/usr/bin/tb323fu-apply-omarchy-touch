@@ -513,6 +513,28 @@ FILE_PATCHES = [
             ),
         ],
     ),
+    (
+        "usr/bin/omarchy-network-wifi-powersave",
+        [
+            (
+                "wifi-powersave-tb323fu-110e",
+                "    ath11k_pci:0x17cb:0x1103 | \\\n"
+                "    ath12k_pci:0x17cb:0x1112 | \\\n"
+                "    ath12k:0x17cb:0x1112 | \\\n"
+                "    ath12k_wifi7_pci:0x17cb:0x1112)\n"
+                "      return 0\n",
+                "    # tb323fu-touch-patch: allow TB323FU Qualcomm Wi-Fi 7 (17cb:110e)\n"
+                "    ath11k_pci:0x17cb:0x1103 | \\\n"
+                "    ath12k_pci:0x17cb:0x1112 | \\\n"
+                "    ath12k:0x17cb:0x1112 | \\\n"
+                "    ath12k_wifi7_pci:0x17cb:0x1112 | \\\n"
+                "    ath12k_pci:0x17cb:0x110e | \\\n"
+                "    ath12k:0x17cb:0x110e | \\\n"
+                "    ath12k_wifi7_pci:0x17cb:0x110e)\n"
+                "      return 0\n",
+            ),
+        ],
+    ),
 ]
 
 
