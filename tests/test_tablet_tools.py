@@ -1223,13 +1223,29 @@ class TestOmamobilePorts(unittest.TestCase):
             "/usr/bin/tb323fu-screen-power ensure-lit",
             "/usr/lib/tb323fu-omarchy/tb323fu-rotanim.so",
             "/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so",
+            "hl.plugin.tb323fu_touch_popup.arm_post()",
         ):
             self.assertIn(token, lua)
         self.assertLess(
-            lua.index("/usr/lib/tb323fu-omarchy/hyprgrass.so"),
             lua.index("/usr/lib/tb323fu-omarchy/tb323fu-touch-popup.so"),
+            lua.index("/usr/lib/tb323fu-omarchy/hyprgrass.so"),
         )
-        self.assertTrue((REPO_ROOT / "tools" / "touch-popup" / "tb323fu-touch-popup.cpp").is_file())
+        self.assertLess(
+            lua.index("/usr/lib/tb323fu-omarchy/hyprgrass.so"),
+            lua.index("hl.plugin.tb323fu_touch_popup.arm_post()"),
+        )
+        cpp_path = REPO_ROOT / "tools" / "touch-popup" / "tb323fu-touch-popup.cpp"
+        self.assertTrue(cpp_path.is_file())
+        cpp = cpp_path.read_text(encoding="utf-8")
+        for token in (
+            "m_events.input.mouse.move.listen(onMouseMove)",
+            'HyprlandAPI::addLuaFunction(g_handle, "tb323fu_touch_popup", "arm_post", luaArmPost)',
+            "m_events.input.touch.down.listen(onTouchDownPre)",
+            "m_events.input.touch.down.listen(onTouchDownPost)",
+            "sendTouchCancel()",
+            '"0.2.0"',
+        ):
+            self.assertIn(token, cpp)
         self.assertTrue(os.access(REPO_ROOT / "tools" / "build-touch-popup.sh", os.X_OK))
 
 

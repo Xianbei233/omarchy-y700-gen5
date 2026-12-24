@@ -1,15 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Pure wl_touch routing plugin for TB323FU on Hyprland 0.57.2.
 //
-// Hyprland's CInputManager::onTouchDown() unconditionally calls refocus(),
-// emitting wl_keyboard::leave/enter and synthetic wl_pointer motion before
-// wl_touch::down reaches clients. Chromium Aura dismisses touch text selection
-// handles and the floating Copy menu on pointer motion or keyboard-focus churn.
+// Both Hyprland's CInputManager::onTouchDown() and hyprgrass's
+// GestureManager::onTouchDown() unconditionally call refocus(pos), emitting
+// synthetic wl_pointer motion before wl_touch::down reaches clients.
+// Chromium Aura's TouchSelectionControllerClientAura::EnvEventObserver
+// observes kMouseMoved globally and immediately calls
+// HideAndDisallowShowingAutomatically(), destroying both teardrop selection
+// handles and the floating Copy menu before the touch ever arrives.
 //
-// Loaded AFTER hyprgrass.so, this plugin intercepts single/multi-touch events
-// targeting the already-focused Wayland window or its popups (skipping top/overlay
-// layers, locked sessions, X11 windows, unfocused windows, and grab-rejected taps)
-// and delivers pure wl_touch events directly through CSeatManager.
+// This plugin sandwiches hyprgrass on Event::bus()->m_events.input.touch.down:
+//   1. Loaded BEFORE hyprgrass.so: a PRE touch.down listener checks whether the
+//      touch targets the already-focused Wayland window or its popups/
+//      subsurfaces (skipping top/overlay layers, locked sessions, X11 windows,
+//      unfocused windows, empty gaps, and grab-rejected taps). When matched, it
+//      sets g_suppressMouseMove = true so the input.mouse.move listener cancels
+//      hyprgrass's refocus() pointer synthesis while leaving touch.down
+//      uncancelled for edge swipes and multi-finger gestures.
+//   2. After hyprgrass loads, hypr-tablet.lua calls
+//      hl.plugin.tb323fu_touch_popup.arm_post(), re-registering the POST
+//      touch.{down,motion,up,cancel} listeners behind hyprgrass. If hyprgrass
+//      didn't claim the event, the POST listener delivers pure wl_touch events
+//      through CSeatManager and cancels touch.down to skip Hyprland's own
+//      second refocus(). If hyprgrass claims a sequence mid-flight, active
+//      slots are cancelled cleanly via sendTouchCancel().
 
 #ifndef WLR_USE_UNSTABLE
 #define WLR_USE_UNSTABLE
@@ -41,10 +55,12 @@
 namespace {
 
 HANDLE g_handle = nullptr;
-CHyprSignalListener g_downListener;
-CHyprSignalListener g_motionListener;
-CHyprSignalListener g_upListener;
-CHyprSignalListener g_cancelListener;
+CHyprSignalListener g_downPreListener;
+CHyprSignalListener g_mouseMoveListener;
+CHyprSignalListener g_downPostListener;
+CHyprSignalListener g_motionPostListener;
+CHyprSignalListener g_upPostListener;
+CHyprSignalListener g_cancelPostListener;
 
 struct STouchSlot {
     PHLMONITORREF mon;
@@ -53,6 +69,18 @@ struct STouchSlot {
     Vector2D origin;
 };
 
+struct SPendingTouch {
+    bool valid = false;
+    int32_t touchID = 0;
+    PHLMONITORREF mon;
+    WP<CWLSurfaceResource> surf;
+    WP<Desktop::View::CPopup> popup;
+    Vector2D origin;
+    Vector2D local;
+};
+
+bool g_suppressMouseMove = false;
+SPendingTouch g_pending{};
 std::unordered_map<int32_t, STouchSlot> g_slots;
 
 PHLMONITOR findMonitor(const ITouch::SDownEvent& e) {
@@ -82,7 +110,24 @@ bool hitsTopOrOverlayLayer(const Desktop::CViewHitTester& hit, const PHLMONITOR&
     return false;
 }
 
-void onTouchDown(ITouch::SDownEvent e, Event::SCallbackInfo& info) {
+void cancelActiveSlots() {
+    if (g_slots.empty()) return;
+    g_slots.clear();
+    if (g_pSeatManager) {
+        g_pSeatManager->sendTouchCancel();
+    }
+}
+
+void onMouseMove(Vector2D, Event::SCallbackInfo& info) {
+    if (g_suppressMouseMove) {
+        info.cancelled = true;
+    }
+}
+
+void onTouchDownPre(ITouch::SDownEvent e, Event::SCallbackInfo& info) {
+    g_suppressMouseMove = false;
+    g_pending = {};
+
     if (info.cancelled || !g_pSeatManager || !g_pInputManager) return;
     if (g_pInputManager->getClickMode() != CLICKMODE_DEFAULT) return;
     if (g_pSessionLockManager && g_pSessionLockManager->isSessionLocked()) return;
@@ -99,7 +144,7 @@ void onTouchDown(ITouch::SDownEvent e, Event::SCallbackInfo& info) {
     const auto focusedWin = Desktop::focusState()->window();
     if (!focusedWin || focusedWin->backend().isX11()) return;
 
-    // 1) Focused window popups first (touch selection Copy menu, dropdowns, menus).
+    // 1) Focused window xdg_popups first (dropdowns, menus).
     const auto head = focusedWin->popupHead();
     auto popup = head ? head->at(pos, true) : nullptr;
     if (!popup && head) {
@@ -112,40 +157,62 @@ void onTouchDown(ITouch::SDownEvent e, Event::SCallbackInfo& info) {
         }
         const Vector2D origin = popup->coordsGlobal();
         const Vector2D local = pos - origin;
-        g_slots[e.touchID] = STouchSlot{mon, surf, popup, origin};
-        g_pInputManager->m_lastInputTouch = true;
-        g_pSeatManager->sendTouchDown(surf, e.timeMs, e.touchID, local);
-        info.cancelled = true;
+        g_pending = SPendingTouch{true, e.touchID, mon, surf, popup, origin, local};
+        g_suppressMouseMove = true;
         return;
     }
 
-    // 2) Already-focused Wayland window surface (handles, text selection, scrolling).
+    // 2) Already-focused Wayland window surface and wl_subsurfaces (including
+    //    Chrome's WaylandBubble Copy menu, even when overhanging the window box).
     auto hitWin = hit.windowAt(pos, Desktop::View::FOCUS_PRIORITY);
     if (!hitWin) {
         hitWin = hit.windowAt(pos, Desktop::View::ALLOW_FLOATING | Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS);
     }
-    if (hitWin != focusedWin) return;
+    if (hitWin && hitWin != focusedWin) return;
 
     Vector2D local;
     const auto surf = hit.windowSurfaceAt(pos, focusedWin, local);
     if (!surf) return;
+    if (!hitWin && focusedWin->wlSurface() && surf == focusedWin->wlSurface()->resource()) {
+        return;
+    }
     if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(surf)) {
         return;
     }
 
-    g_slots[e.touchID] = STouchSlot{mon, surf, {}, pos - local};
+    g_pending = SPendingTouch{true, e.touchID, mon, surf, {}, pos - local, local};
+    g_suppressMouseMove = true;
+}
+
+void onTouchDownPost(ITouch::SDownEvent e, Event::SCallbackInfo& info) {
+    g_suppressMouseMove = false;
+    const SPendingTouch pending = g_pending;
+    g_pending = {};
+
+    if (info.cancelled) {
+        cancelActiveSlots();
+        return;
+    }
+    if (!pending.valid || pending.touchID != e.touchID) return;
+
+    const auto mon = pending.mon.lock();
+    const auto surf = pending.surf.lock();
+    if (!mon || !surf || !g_pSeatManager || !g_pInputManager) return;
+
+    g_slots[e.touchID] = STouchSlot{mon, surf, pending.popup, pending.origin};
     g_pInputManager->m_lastInputTouch = true;
-    g_pSeatManager->sendTouchDown(surf, e.timeMs, e.touchID, local);
+    g_pSeatManager->sendTouchDown(surf, e.timeMs, e.touchID, pending.local);
     info.cancelled = true;
 }
 
-void onTouchMotion(ITouch::SMotionEvent e, Event::SCallbackInfo& info) {
-    auto it = g_slots.find(e.touchID);
-    if (it == g_slots.end()) return;
+void onTouchMotionPost(ITouch::SMotionEvent e, Event::SCallbackInfo& info) {
     if (info.cancelled) {
-        g_slots.erase(it);
+        cancelActiveSlots();
         return;
     }
+
+    auto it = g_slots.find(e.touchID);
+    if (it == g_slots.end()) return;
 
     const auto mon = it->second.mon.lock();
     if (!mon || !g_pSeatManager || !g_pInputManager) {
@@ -164,7 +231,12 @@ void onTouchMotion(ITouch::SMotionEvent e, Event::SCallbackInfo& info) {
     info.cancelled = true;
 }
 
-void onTouchUp(ITouch::SUpEvent e, Event::SCallbackInfo& info) {
+void onTouchUpPost(ITouch::SUpEvent e, Event::SCallbackInfo& info) {
+    if (info.cancelled) {
+        cancelActiveSlots();
+        return;
+    }
+
     auto it = g_slots.find(e.touchID);
     if (it == g_slots.end()) return;
     g_slots.erase(it);
@@ -175,13 +247,30 @@ void onTouchUp(ITouch::SUpEvent e, Event::SCallbackInfo& info) {
     info.cancelled = true;
 }
 
-void onTouchCancel(ITouch::SCancelEvent, Event::SCallbackInfo& info) {
+void onTouchCancelPost(ITouch::SCancelEvent, Event::SCallbackInfo& info) {
     if (g_slots.empty()) return;
     g_slots.clear();
     if (!g_pSeatManager) return;
 
     g_pSeatManager->sendTouchCancel();
     info.cancelled = true;
+}
+
+void armPostListeners() {
+    g_downPostListener.reset();
+    g_motionPostListener.reset();
+    g_upPostListener.reset();
+    g_cancelPostListener.reset();
+
+    g_downPostListener = Event::bus()->m_events.input.touch.down.listen(onTouchDownPost);
+    g_motionPostListener = Event::bus()->m_events.input.touch.motion.listen(onTouchMotionPost);
+    g_upPostListener = Event::bus()->m_events.input.touch.up.listen(onTouchUpPost);
+    g_cancelPostListener = Event::bus()->m_events.input.touch.cancel.listen(onTouchCancelPost);
+}
+
+int luaArmPost(lua_State*) {
+    armPostListeners();
+    return 0;
 }
 
 } // namespace
@@ -192,22 +281,26 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
 
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_handle = handle;
-    g_downListener = Event::bus()->m_events.input.touch.down.listen(onTouchDown);
-    g_motionListener = Event::bus()->m_events.input.touch.motion.listen(onTouchMotion);
-    g_upListener = Event::bus()->m_events.input.touch.up.listen(onTouchUp);
-    g_cancelListener = Event::bus()->m_events.input.touch.cancel.listen(onTouchCancel);
+    g_downPreListener = Event::bus()->m_events.input.touch.down.listen(onTouchDownPre);
+    g_mouseMoveListener = Event::bus()->m_events.input.mouse.move.listen(onMouseMove);
+    armPostListeners();
+    HyprlandAPI::addLuaFunction(g_handle, "tb323fu_touch_popup", "arm_post", luaArmPost);
     return {
         "tb323fu-touch-popup",
         "Pure wl_touch delivery for focused Wayland windows and popups",
         "omarchy-y700-gen5",
-        "0.1.0",
+        "0.2.0",
     };
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
-    g_downListener.reset();
-    g_motionListener.reset();
-    g_upListener.reset();
-    g_cancelListener.reset();
+    g_downPreListener.reset();
+    g_mouseMoveListener.reset();
+    g_downPostListener.reset();
+    g_motionPostListener.reset();
+    g_upPostListener.reset();
+    g_cancelPostListener.reset();
+    g_suppressMouseMove = false;
+    g_pending = {};
     g_slots.clear();
 }
