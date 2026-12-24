@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy
+Target = tb323fu-omarchy-support
+
+[Action]
+Description = Re-applying TB323FU Omarchy touch patches...
+When = PostTransaction
+Exec = /usr/bin/tb323fu-apply-omarchy-touch

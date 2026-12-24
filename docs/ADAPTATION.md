@@ -54,3 +54,13 @@
 - `/etc/pacman.conf` 中 `[omarchy]` 置顶，并排除 `linux-aarch64`、`mkinitcpio`、`mkinitcpio-busybox`。
 - 通过 `IgnorePkg = tb323fu-platform tb323fu-helper tb323fu-settings tb323fu-omarchy-support linux-aarch64 mkinitcpio` 防止系统滚动更新误装发行版内核或覆盖平板专用包。
 - 内核与驱动模块默认由 `boot_a` 镜像的 initramfs 共享挂载（`/lib/modules/$(uname -r)`），升级内核统一走 `tb323fu-ctl kernel`。
+
+## 7. Omamobile 触屏组件拆件适配
+
+在不替换 Fcitx5 + 万象拼音 OSK、不强制单窗口最大化的前提下，从 [omamobile/omamobile](https://github.com/omamobile/omamobile)（MIT）拆分并适配了以下能力：
+
+- **`tb323fu.quicksettings`**：下拉快捷控制中心与通知栏（Wi-Fi/蓝牙子面板、亮度/音量滑块、MPRIS 媒体卡片、通知历史与滑动消除），并替换/新增平板专属磁贴（旋转锁、虚拟触控板、屏幕键盘、手电筒、旁路充电、刷新率、休眠、锁屏）。
+- **`tb323fu.switcher`**：卡片式多任务切换器（支持上滑关闭、长按分屏/移至独立工作区，底层由 `/usr/bin/tb323fu-window-action` 通过 Hyprland Lua IPC 执行）。
+- **`tb323fu-back-action`**：左右边缘内滑智能返回（优先收起 OSK → 隐藏已打开的快捷面板/切换器 → 发送 `Escape`）。
+- **`tb323fu-apply-omarchy-touch` + pacman Hook `95-tb323fu-omarchy-touch.hook`**：幂等修补 Omarchy 4.6.2 的 `/etc/pam.d/omarchy-lock-password`、锁屏内嵌双模触屏键盘 `TouchKeypad.qml`（`ABC` 全键盘 + `123`/符号键盘）、Polkit 虚拟键盘兼容、通知横幅滑动关闭与常驻 `✕`、`notifications forget` IPC 及菜单右滑返回。
+- **Chromium 长按右键**：并入 `tb323fu-two-finger-rightclick`，在 Chromium/Chrome/Brave 及其 WebApp 上单指原地长按 500 ms 松手后触发右键菜单（自动跳过覆盖层与 Firefox）。

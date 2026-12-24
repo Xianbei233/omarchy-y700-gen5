@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "tb323fu.switcher",
+  "name": "App switcher",
+  "version": "0.1.0",
+  "author": "TB323FU Omarchy (adapted from Omamobile, MIT)",
+  "license": "MIT",
+  "description": "Card-based recent apps switcher for TB323FU: swipe through open windows, tap to switch, flick up to close, or hold to tile with another app or move to its own workspace.",
+  "kinds": [
+    "panel"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Switcher.qml"
+  }
+}

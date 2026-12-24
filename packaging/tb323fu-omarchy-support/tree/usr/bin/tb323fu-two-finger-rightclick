@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 """Rotation-aware two-finger-tap-to-right-click daemon for TB323FU touchscreen.
 
-Adapted from javon27/omarchy-surface-touch (two-finger-right-click/two-finger-right-click.py).
+Adapted from javon27/omarchy-surface-touch (two-finger-right-click/two-finger-right-click.py)
+and omamobile/omamobile (omamobile-longpress-menu, MIT).
 Passively reads the direct-input touchscreen (never calls EVIOCGRAB) and emits a
 right-click via an absolute uinput pointer after transforming coordinates for the
-current Hyprland output rotation. Skips browsers with native two-finger tap gestures
-and skips taps landing inside active OSK or virtual trackpad rects.
+current Hyprland output rotation:
+  1. Two-finger tap on non-browser windows (skips OSK/trackpad excluded rects).
+  2. Optional single-finger hold-and-lift (>= 500 ms, still) on Chromium-family
+     browsers and Chromium/Brave/Chrome webapps, guarded against overlay layers.
 """
 
 import glob
@@ -14,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import subprocess
 import time
 
@@ -21,6 +25,26 @@ DEVICE_NAME = os.environ.get("TOUCH_DEVICE_NAME")
 TAP_MAX_DURATION = int(os.environ.get("TAP_MAX_DURATION_MS", "350")) / 1000.0
 SECOND_FINGER_WINDOW = int(os.environ.get("SECOND_FINGER_WINDOW_MS", "150")) / 1000.0
 MOVE_FUZZ_PERCENT = float(os.environ.get("MOVE_FUZZ_PERCENT", "3.0"))
+
+CHROMIUM_LONGPRESS = os.environ.get("CHROMIUM_LONGPRESS", "1") == "1"
+LONGPRESS_HOLD_S = int(os.environ.get("LONGPRESS_HOLD_MS", "500")) / 1000.0
+LONGPRESS_SLOP_PERCENT = float(os.environ.get("LONGPRESS_SLOP_PERCENT", "3.0"))
+
+CHROMIUM_CLASSES_RE = re.compile(
+    os.environ.get(
+        "CHROMIUM_LONGPRESS_CLASSES",
+        r"(?i)^(brave(-browser)?|chromium(-browser)?|google-chrome(-\w+)?|chrome|"
+        r"vivaldi(-stable)?|microsoft-edge(-\w+)?|thorium(-browser)?|"
+        r"(brave|chrome|chromium|msedge|vivaldi|thorium)-\S*__\S*-\w+)$",
+    )
+)
+TRANSPARENT_STAGE_LAYERS = frozenset({"tb323fu-fcitx5-osk", "tb323fu-trackpad"})
+PASSIVE_STRIP_LAYERS = frozenset({"omarchy-bar", "omarchy-dock", "omarchy-notifications"})
+LAYERS_LUA = (
+    'local o={} for _,l in ipairs(hl.get_layers()) do if l.mapped and l.layer>=2 then '
+    'o[#o+1]=table.concat({l.monitor and l.monitor.name or "",l.namespace,l.layer,'
+    'l.keyboard_interactivity,l.x,l.y,l.w,l.h},"|") end end return table.concat(o,"\\n")'
+)
 
 NATIVE_GESTURE_APPS = (
     "chromium",
@@ -88,6 +112,114 @@ def should_skip_window_class(win_class, skip_list=NATIVE_GESTURE_APPS):
     return any(tok in low for tok in skip_list)
 
 
+def is_chromium_window_class(win_class):
+    """Return True for Chromium-family browsers and their web app windows."""
+    if not win_class:
+        return False
+    return bool(CHROMIUM_CLASSES_RE.match(str(win_class).strip()))
+
+
+def _layer_covers_point(layer, px, py):
+    ns = layer.get("namespace", "")
+    if ns in TRANSPARENT_STAGE_LAYERS:
+        return False
+    if ns in PASSIVE_STRIP_LAYERS and int(layer.get("kb", 0)) == 0:
+        return False
+    box = layer.get("box") or (0, 0, 0, 0)
+    return point_in_rect(px, py, box)
+
+
+def _find_client_at_point(clients, active_ws_id, px, py):
+    """Return top client under (px, py) on active workspace (floating preferred)."""
+    floating_hits = []
+    tiled_hits = []
+    for c in clients or []:
+        if not c.get("mapped") or c.get("hidden"):
+            continue
+        ws_id = (c.get("workspace") or {}).get("id")
+        if active_ws_id is not None and ws_id != active_ws_id:
+            continue
+        at = c.get("at") or [0, 0]
+        size = c.get("size") or [0, 0]
+        if point_in_rect(px, py, (float(at[0]), float(at[1]), float(size[0]), float(size[1]))):
+            if c.get("floating"):
+                floating_hits.append(c)
+            else:
+                tiled_hits.append(c)
+    if floating_hits:
+        return floating_hits[-1]
+    if tiled_hits:
+        return tiled_hits[-1]
+    return None
+
+
+class LongPressTracker:
+    """Detect a clean single-finger hold-and-lift without drift or second finger."""
+
+    def __init__(self, span_x, span_y, hold_s=LONGPRESS_HOLD_S, slop_percent=LONGPRESS_SLOP_PERCENT):
+        self.span_x = max(1.0, float(span_x))
+        self.span_y = max(1.0, float(span_y))
+        self.hold_s = float(hold_s)
+        self.slop = self.span_x * float(slop_percent) / 100.0
+        self.slot = 0
+        self.active_slots = set()
+        self.pos = {}
+        self.start = None  # (t, x, y)
+        self.cancelled = False
+
+    def reset(self):
+        self.active_slots.clear()
+        self.pos.clear()
+        self.start = None
+        self.cancelled = False
+
+    def feed(self, t, ev_type, code, value, *, abs_mt_slot=47, abs_mt_tid=57,
+             abs_mt_x=53, abs_mt_y=54, ev_abs=3, ev_syn=0, syn_report=0):
+        """Feed one evdev event; returns (x, y) on clean long-press lift, else None."""
+        if ev_type == ev_abs:
+            if code == abs_mt_slot:
+                self.slot = value
+            elif code == abs_mt_tid:
+                if value < 0:
+                    self.active_slots.discard(self.slot)
+                else:
+                    self.active_slots.add(self.slot)
+                    self.pos[self.slot] = [None, None]
+                    if len(self.active_slots) > 1:
+                        self.cancelled = True
+            elif code == abs_mt_x:
+                p = self.pos.setdefault(self.slot, [None, None])
+                p[0] = value
+            elif code == abs_mt_y:
+                p = self.pos.setdefault(self.slot, [None, None])
+                p[1] = value
+        elif ev_type == ev_syn and code == syn_report:
+            if not self.active_slots:
+                result = None
+                if not self.cancelled and self.start is not None:
+                    st, sx, sy = self.start
+                    if (t - st) >= self.hold_s:
+                        result = (sx, sy)
+                self.start = None
+                self.cancelled = False
+                self.pos.clear()
+                return result
+            if self.cancelled:
+                return None
+            if len(self.active_slots) > 1:
+                self.cancelled = True
+                return None
+            only_slot = next(iter(self.active_slots))
+            xy = self.pos.get(only_slot) or [None, None]
+            if xy[0] is None or xy[1] is None:
+                return None
+            if self.start is None:
+                self.start = (t, xy[0], xy[1])
+            elif abs(xy[0] - self.start[1]) + abs(xy[1] - self.start[2]) > self.slop:
+                self.cancelled = True
+        return None
+
+
 def resolve_session_target():
     """Return ``(runtime_dir, uid, gid)`` for the active desktop session."""
     env_rt = os.environ.get("USER_XDG_RUNTIME_DIR")
@@ -114,59 +246,105 @@ def resolve_session_target():
     return (None, None, None)
 
 
+def _iter_hypr_sessions(rt):
+    hypr_dir = Path(rt) / "hypr"
+    if not hypr_dir.is_dir():
+        return
+    for entry in sorted(hypr_dir.iterdir()):
+        if entry.is_dir() and (entry / ".socket.sock").exists():
+            yield entry.name
+
+
+def _pick_internal_monitor(monitors):
+    for mon in monitors:
+        if mon.get("focused"):
+            return mon
+    for mon in monitors:
+        if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
+            return mon
+    return monitors[0] if monitors else None
+
+
+def _run_hypr_cmd(args, env, uid, gid):
+    return subprocess.run(
+        args,
+        env=env,
+        user=uid,
+        group=gid,
+        extra_groups=[],
+        capture_output=True,
+        text=True,
+        timeout=1,
+        check=False,
+    )
+
+
+def query_hypr_point_target(u, v):
+    """Map raw normalized (u, v) to (rt, su, sv, win_class, covered_by_layer)."""
+    rt, uid, gid = resolve_session_target()
+    if not rt or uid is None:
+        return (None, u, v, None, False)
+    for sig in _iter_hypr_sessions(rt):
+        env = {**os.environ, "HYPRLAND_INSTANCE_SIGNATURE": sig, "XDG_RUNTIME_DIR": rt}
+        try:
+            mon_res = _run_hypr_cmd(["hyprctl", "-j", "monitors"], env, uid, gid)
+            monitors = json.loads(mon_res.stdout) if mon_res.returncode == 0 and mon_res.stdout.strip() else []
+            chosen = _pick_internal_monitor(monitors)
+            if not chosen:
+                return (rt, u, v, None, False)
+            w = float(chosen.get("width") or 0)
+            h = float(chosen.get("height") or 0)
+            scale = float(chosen.get("scale") or 1.0)
+            transform = int(chosen.get("transform") or 0)
+            if transform % 2 == 1:
+                w, h = h, w
+            lw = (w / scale) if scale > 0 else 0
+            lh = (h / scale) if scale > 0 else 0
+            su, sv = transform_touch_coords(u, v, transform)
+            px = float(chosen.get("x") or 0) + su * lw
+            py = float(chosen.get("y") or 0) + sv * lh
+
+            for rect in load_excluded_rects(rt):
+                if point_in_rect(px - float(chosen.get("x") or 0), py - float(chosen.get("y") or 0), rect):
+                    return (rt, su, sv, None, True)
+
+            layers_res = _run_hypr_cmd(["hyprctl", "repl", LAYERS_LUA], env, uid, gid)
+            mon_name = str(chosen.get("name") or "")
+            if layers_res.returncode == 0:
+                for line in layers_res.stdout.strip().splitlines():
+                    parts = line.split("|")
+                    if len(parts) != 8 or parts[0] != mon_name:
+                        continue
+                    try:
+                        level, kb, lx, ly, lwid, lhgt = (int(float(n)) for n in parts[2:])
+                    except ValueError:
+                        continue
+                    if level in (2, 3) and _layer_covers_point({"namespace": parts[1], "kb": kb, "box": (lx, ly, lwid, lhgt)}, px, py):
+                        return (rt, su, sv, None, True)
+
+            cli_res = _run_hypr_cmd(["hyprctl", "-j", "clients"], env, uid, gid)
+            clients = json.loads(cli_res.stdout) if cli_res.returncode == 0 and cli_res.stdout.strip() else []
+            active_ws = (chosen.get("activeWorkspace") or {}).get("id")
+            hit = _find_client_at_point(clients, active_ws, px, py)
+            win_class = (hit.get("class") or hit.get("initialClass")) if isinstance(hit, dict) else None
+            return (rt, su, sv, win_class, False)
+        except Exception:
+            continue
+    return (rt, u, v, None, False)
+
+
 def query_hypr_state():
     """Query focused monitor logical geometry, transform, and active window class."""
     rt, uid, gid = resolve_session_target()
     if not rt or uid is None:
         return (None, 0, 0, 0, None)
-    hypr_dir = Path(rt) / "hypr"
-    if not hypr_dir.is_dir():
-        return (rt, 0, 0, 0, None)
-    for entry in sorted(hypr_dir.iterdir()):
-        if not entry.is_dir() or not (entry / ".socket.sock").exists():
-            continue
-        env = {
-            **os.environ,
-            "HYPRLAND_INSTANCE_SIGNATURE": entry.name,
-            "XDG_RUNTIME_DIR": rt,
-        }
+    for sig in _iter_hypr_sessions(rt):
+        env = {**os.environ, "HYPRLAND_INSTANCE_SIGNATURE": sig, "XDG_RUNTIME_DIR": rt}
         try:
-            mon_res = subprocess.run(
-                ["hyprctl", "-j", "monitors"],
-                env=env,
-                user=uid,
-                group=gid,
-                extra_groups=[],
-                capture_output=True,
-                text=True,
-                timeout=1,
-                check=False,
-            )
-            win_res = subprocess.run(
-                ["hyprctl", "-j", "activewindow"],
-                env=env,
-                user=uid,
-                group=gid,
-                extra_groups=[],
-                capture_output=True,
-                text=True,
-                timeout=1,
-                check=False,
-            )
+            mon_res = _run_hypr_cmd(["hyprctl", "-j", "monitors"], env, uid, gid)
+            win_res = _run_hypr_cmd(["hyprctl", "-j", "activewindow"], env, uid, gid)
             monitors = json.loads(mon_res.stdout) if mon_res.returncode == 0 and mon_res.stdout.strip() else []
-            chosen = None
-            for mon in monitors:
-                if mon.get("focused"):
-                    chosen = mon
-                    break
-            if chosen is None:
-                for mon in monitors:
-                    if str(mon.get("name", "")).startswith(("DSI-", "eDP-", "LVDS-")):
-                        chosen = mon
-                        break
-            if chosen is None and monitors:
-                chosen = monitors[0]
-
+            chosen = _pick_internal_monitor(monitors)
             logical_w = logical_h = transform = 0
             if chosen:
                 w = int(chosen.get("width") or 0)
@@ -296,6 +474,19 @@ def main():
             if abs(cx - sx) > fuzz_x or abs(cy - sy) > fuzz_y:
                 abort()
 
+        def emit_right_click(su, sv):
+            abs_x = int(round(su * ABS_RANGE_MAX))
+            abs_y = int(round(sv * ABS_RANGE_MAX))
+            ui.write(e.EV_ABS, e.ABS_X, abs_x)
+            ui.write(e.EV_ABS, e.ABS_Y, abs_y)
+            ui.syn()
+            time.sleep(0.015)
+            ui.write(e.EV_KEY, e.BTN_RIGHT, 1)
+            ui.syn()
+            time.sleep(0.015)
+            ui.write(e.EV_KEY, e.BTN_RIGHT, 0)
+            ui.syn()
+
         def fire_click():
             rt, logical_w, logical_h, transform, win_class = query_hypr_state()
             if should_skip_window_class(win_class):
@@ -315,19 +506,28 @@ def main():
                 for rect in load_excluded_rects(rt):
                     if point_in_rect(sx, sy, rect):
                         return
-            abs_x = int(round(su * ABS_RANGE_MAX))
-            abs_y = int(round(sv * ABS_RANGE_MAX))
-            ui.write(e.EV_ABS, e.ABS_X, abs_x)
-            ui.write(e.EV_ABS, e.ABS_Y, abs_y)
-            ui.syn()
-            ui.write(e.EV_KEY, e.BTN_RIGHT, 1)
-            ui.syn()
-            time.sleep(0.01)
-            ui.write(e.EV_KEY, e.BTN_RIGHT, 0)
-            ui.syn()
+            emit_right_click(su, sv)
+
+        longpress = LongPressTracker(span_x, span_y) if CHROMIUM_LONGPRESS else None
 
         try:
             for ev in dev.read_loop():
+                now = time.monotonic()
+                lp_hit = None
+                if longpress is not None:
+                    lp_hit = longpress.feed(
+                        now,
+                        ev.type,
+                        ev.code,
+                        ev.value,
+                        abs_mt_slot=e.ABS_MT_SLOT,
+                        abs_mt_tid=e.ABS_MT_TRACKING_ID,
+                        abs_mt_x=e.ABS_MT_POSITION_X,
+                        abs_mt_y=e.ABS_MT_POSITION_Y,
+                        ev_abs=e.EV_ABS,
+                        ev_syn=e.EV_SYN,
+                        syn_report=e.SYN_REPORT,
+                    )
                 if ev.type == e.EV_ABS:
                     if ev.code == e.ABS_MT_SLOT:
                         cur_slot = ev.value
@@ -336,7 +536,6 @@ def main():
                             slots.pop(cur_slot, None)
                         else:
                             slots[cur_slot] = {"x": None, "y": None}
-                            now = time.monotonic()
                             if state == "idle":
                                 state = "one-down"
                                 gesture_start = now
@@ -357,10 +556,16 @@ def main():
                             check_fuzz(cur_slot)
                 elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
                     if len(slots) == 0 and state != "idle":
-                        elapsed = (time.monotonic() - gesture_start) if gesture_start else None
+                        elapsed = (now - gesture_start) if gesture_start else None
                         if state == "two-down" and elapsed is not None and elapsed <= TAP_MAX_DURATION:
                             fire_click()
                         reset()
+                    if lp_hit is not None:
+                        u = (lp_hit[0] - x_info.min) / span_x
+                        v = (lp_hit[1] - y_info.min) / span_y
+                        _rt, su, sv, win_class, covered = query_hypr_point_target(u, v)
+                        if not covered and is_chromium_window_class(win_class):
+                            emit_right_click(su, sv)
         except OSError as exc:
             log(f"touch device error ({exc}), reopening...")
             try:

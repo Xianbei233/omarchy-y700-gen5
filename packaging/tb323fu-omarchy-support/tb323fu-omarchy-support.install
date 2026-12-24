@@ -25,6 +25,11 @@ post_install() {
       tb323fu-trackpad-injector.service \
       tb323fu-two-finger-rightclick.service >/dev/null 2>&1 || true
   fi
+
+  # Apply idempotent Omarchy touch patches (lock keypad, PAM, polkit OSK, toast swipe, menu swipe).
+  if [ -x /usr/bin/tb323fu-apply-omarchy-touch ]; then
+    /usr/bin/tb323fu-apply-omarchy-touch >/dev/null 2>&1 || true
+  fi
 }
 
 post_upgrade() {

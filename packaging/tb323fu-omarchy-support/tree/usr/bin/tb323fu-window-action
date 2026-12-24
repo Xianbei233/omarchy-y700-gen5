@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Hyprland Lua window workspace helper for TB323FU App Switcher.
+
+Usage:
+  tb323fu-window-action show-with <addrA> <addrB>
+  tb323fu-window-action own-screen <addrA>
+"""
+
+import json
+import re
+import subprocess
+import sys
+
+ADDR_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def normalize_address(raw):
+    text = str(raw or "").strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    if not text or not ADDR_RE.match(text):
+        raise ValueError(f"invalid Hyprland window address: {raw!r}")
+    return f"0x{text}"
+
+
+def dispatch(expr):
+    subprocess.run(["hyprctl", "dispatch", expr], check=False, capture_output=True, text=True, timeout=3)
+
+
+def list_clients():
+    res = subprocess.run(["hyprctl", "-j", "clients"], check=False, capture_output=True, text=True, timeout=3)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    data = json.loads(res.stdout)
+    return data if isinstance(data, list) else []
+
+
+def find_client(clients, addr):
+    target = normalize_address(addr)
+    for c in clients:
+        raw = str(c.get("address") or "").lower()
+        if raw == target or f"0x{raw.lstrip('0x')}" == target:
+            return c
+    return None
+
+
+def build_show_with_dispatches(addr_a, target_ws, client_a=None, client_b=None):
+    a = normalize_address(addr_a)
+    ws = str(target_ws)
+    cmds = []
+    if client_a and client_a.get("fullscreen"):
+        cmds.append(f'hl.dsp.window.fullscreen({{ window = "address:{a}", mode = "fullscreen", action = "unset" }})')
+    if client_a and client_a.get("floating"):
+        cmds.append(f'hl.dsp.window.float({{ window = "address:{a}", action = "unset" }})')
+    if client_b:
+        b = normalize_address(client_b.get("address"))
+        if client_b.get("fullscreen"):
+            cmds.append(f'hl.dsp.window.fullscreen({{ window = "address:{b}", mode = "fullscreen", action = "unset" }})')
+        if client_b.get("floating"):
+            cmds.append(f'hl.dsp.window.float({{ window = "address:{b}", action = "unset" }})')
+    cmds.append(f'hl.dsp.window.move({{ window = "address:{a}", workspace = "{ws}" }})')
+    cmds.append(f'hl.dsp.focus({{ workspace = "{ws}" }})')
+    return cmds
+
+
+def build_own_screen_dispatches(addr_a):
+    a = normalize_address(addr_a)
+    return [
+        f'hl.dsp.window.move({{ window = "address:{a}", workspace = "empty" }})',
+        f'hl.dsp.focus({{ window = "address:{a}" }})',
+    ]
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) == 3 and args[0] == "show-with":
+        addr_a = normalize_address(args[1])
+        addr_b = normalize_address(args[2])
+        clients = list_clients()
+        client_a = find_client(clients, addr_a)
+        client_b = find_client(clients, addr_b)
+        if not client_b:
+            print(f"tb323fu-window-action: target window {addr_b} not found", file=sys.stderr)
+            return 1
+        ws_b = (client_b.get("workspace") or {}).get("id")
+        if ws_b is None:
+            print(f"tb323fu-window-action: target window {addr_b} has no workspace", file=sys.stderr)
+            return 1
+        for cmd in build_show_with_dispatches(addr_a, ws_b, client_a=client_a, client_b=client_b):
+            dispatch(cmd)
+        return 0
+    if len(args) == 2 and args[0] == "own-screen":
+        addr_a = normalize_address(args[1])
+        for cmd in build_own_screen_dispatches(addr_a):
+            dispatch(cmd)
+        return 0
+    print("usage: tb323fu-window-action (show-with <addrA> <addrB> | own-screen <addrA>)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

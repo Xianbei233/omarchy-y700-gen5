@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "tb323fu.quicksettings",
+  "name": "Tablet quick settings",
+  "version": "0.1.0",
+  "author": "TB323FU Omarchy (adapted from Omamobile, MIT)",
+  "license": "MIT",
+  "description": "Pull-down quick settings and notification shade for TB323FU: Wi-Fi, Bluetooth, rotation lock, virtual trackpad, Fcitx5 OSK, DND, torch, bypass charging, refresh rate, theme, night light, stay awake, battery saver, screenshot, clipboard, sleep, and lock, plus brightness/volume sliders and MPRIS media controls.",
+  "kinds": ["panel"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "QuickSettings.qml"
+  }
+}

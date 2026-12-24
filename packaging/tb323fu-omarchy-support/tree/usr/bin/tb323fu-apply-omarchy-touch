@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Idempotent touch/tablet patcher for Omarchy 4.6.2 shell files on TB323FU.
+
+Patches applied (each guarded by marker comments and safely skipped if an
+upstream anchor changes):
+  1. /etc/pam.d/omarchy-lock-password (only created if missing)
+  2. /usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml + LockView.qml
+  3. /usr/share/omarchy/shell/plugins/polkit/PolkitAgent.qml
+  4. /usr/share/omarchy/shell/plugins/notifications/Toast.qml
+  5. /usr/share/omarchy/shell/plugins/notifications/Service.qml
+  6. /usr/share/omarchy/shell/plugins/menu/Menu.qml
+
+Flags:
+  --root <dir>   Target root prefix (default: /)
+  --check        Verify all applicable patches are present; exit 1 if any missing
+  --dry-run      Report planned changes without writing
+  --revert       Reverse all TB323FU touch patches cleanly
+"""
+
+import argparse
+from pathlib import Path
+import sys
+
+PAM_MARKER = "# tb323fu-touch-patch: lock-password PAM"
+PAM_CONTENT = f"""#%PAM-1.0
+{PAM_MARKER}
+auth       required                    pam_faillock.so preauth silent deny=10 unlock_time=120
+-auth      [success=2 default=ignore]  pam_systemd_home.so
+auth       [success=1 default=bad]     pam_unix.so try_first_pass nullok
+auth       [default=die]               pam_faillock.so authfail deny=10 unlock_time=120
+auth       optional                    pam_permit.so
+auth       required                    pam_env.so
+auth       required                    pam_faillock.so authsucc
+account    include                     system-local-login
+"""
+
+KEYPAD_SRC_REL = "usr/share/tb323fu-omarchy/lock/TouchKeypad.qml"
+KEYPAD_DST_REL = "usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml"
+
+# Each entry: (rel_path, list of (name, original_snippet, patched_snippet))
+FILE_PATCHES = [
+    (
+        "usr/share/omarchy/shell/plugins/lock/LockView.qml",
+        [
+            (
+                "lock-offset",
+                "    BorderSurface {\n"
+                "      id: inputField\n"
+                "      width: root.fieldWidth\n"
+                "      height: root.fieldHeight\n"
+                "      anchors.centerIn: parent\n",
+                "    BorderSurface {\n"
+                "      id: inputField\n"
+                "      width: root.fieldWidth\n"
+                "      height: root.fieldHeight\n"
+                "      anchors.centerIn: parent\n"
+                "      anchors.verticalCenterOffset: -Math.min(140, Math.round(parent.height * 0.17)) // tb323fu-touch-patch\n",
+            ),
+            (
+                "lock-keypad",
+                "      horizontalAlignment: Text.AlignHCenter\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                "      horizontalAlignment: Text.AlignHCenter\n"
+                "    }\n"
+                "\n"
+                "    // tb323fu-touch-patch: embedded touch keyboard (ABC + 123/symbols)\n"
+                "    TouchKeypad {\n"
+                "      id: touchKeypad\n"
+                "      anchors.top: inputField.bottom\n"
+                "      anchors.topMargin: 24\n"
+                "      anchors.horizontalCenter: parent.horizontalCenter\n"
+                "      onCharPressed: function(ch) {\n"
+                "        if (!root.inputEnabled || root.authenticatingPassword) return\n"
+                "        root.wakeRequested()\n"
+                "        if (root.failureMessage.length > 0) root.clearFailureRequested()\n"
+                "        root.passwordTextEdited(root.passwordText + ch)\n"
+                "      }\n"
+                "      onBackspace: {\n"
+                "        if (!root.inputEnabled || root.authenticatingPassword) return\n"
+                "        root.wakeRequested()\n"
+                "        if (root.passwordText.length > 0)\n"
+                "          root.passwordTextEdited(root.passwordText.slice(0, -1))\n"
+                "      }\n"
+                "      onClearAll: {\n"
+                "        if (!root.inputEnabled || root.authenticatingPassword) return\n"
+                "        root.wakeRequested()\n"
+                "        root.passwordTextEdited(\"\")\n"
+                "      }\n"
+                "      onSubmit: {\n"
+                "        if (!root.inputEnabled || root.authenticatingPassword) return\n"
+                "        root.wakeRequested()\n"
+                "        var submitted = root.passwordText\n"
+                "        root.passwordTextEdited(\"\")\n"
+                "        if (submitted.length > 0) root.submitPassword(submitted)\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/polkit/PolkitAgent.qml",
+        [
+            (
+                "polkit-refocus",
+                "    if (fingerprintMode) keyCatcher.forceActiveFocus()\n"
+                "    else passwordInput.forceActiveFocus()\n",
+                "    // tb323fu-touch-patch: re-toggle focus so OSK re-appears after error\n"
+                "    if (fingerprintMode) {\n"
+                "      keyCatcher.forceActiveFocus()\n"
+                "      return\n"
+                "    }\n"
+                "    if (passwordInput.activeFocus) keyCatcher.forceActiveFocus()\n"
+                "    passwordInput.forceActiveFocus()\n",
+            ),
+            (
+                "polkit-error-refocus",
+                "    onTriggered: root.errorFlash = false\n",
+                "    onTriggered: { root.errorFlash = false; Qt.callLater(root.refocus) } // tb323fu-touch-patch\n",
+            ),
+            (
+                "polkit-layer",
+                "    WlrLayershell.layer: WlrLayer.Overlay\n"
+                "    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive\n"
+                "    exclusionMode: ExclusionMode.Ignore\n",
+                "    // tb323fu-touch-patch: keep OSK above polkit prompt and usable\n"
+                "    WlrLayershell.layer: WlrLayer.Top\n"
+                "    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand\n"
+                "    exclusionMode: ExclusionMode.Normal\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/notifications/Toast.qml",
+        [
+            (
+                "toast-swipe",
+                "  property var actions: []                   // what the sender put on the wire\n",
+                "  property var actions: []                   // what the sender put on the wire\n"
+                "  // tb323fu-touch-patch: horizontal swipe-to-dismiss for touchscreens\n"
+                "  property real swipeOffset: 0\n"
+                "  transform: Translate { x: card.swipeOffset }\n"
+                "  DragHandler {\n"
+                "    target: null\n"
+                "    enabled: !card.place.hidden && !card.place.leaving\n"
+                "    acceptedDevices: PointerDevice.TouchScreen\n"
+                "    xAxis.enabled: true\n"
+                "    yAxis.enabled: false\n"
+                "    onActiveTranslationChanged: if (active) card.swipeOffset = activeTranslation.x\n"
+                "    onActiveChanged: {\n"
+                "      if (!active) {\n"
+                "        var dismiss = Math.abs(card.swipeOffset) >= Math.min(Style.space(90), card.width * 0.25)\n"
+                "        card.swipeOffset = 0\n"
+                "        if (dismiss) card.dismissed()\n"
+                "      }\n"
+                "    }\n"
+                "  }\n",
+            ),
+            (
+                "toast-hide-age",
+                "                text: card.ageText\n"
+                "                color: card.dimColor\n"
+                "                opacity: card.hovered ? 0 : 1\n",
+                "                text: card.ageText\n"
+                "                color: card.dimColor\n"
+                "                opacity: 0 // tb323fu-touch-patch\n",
+            ),
+            (
+                "toast-close-touch",
+                "                implicitWidth: closeMark.implicitWidth + Style.space(6)\n"
+                "                implicitHeight: closeMark.implicitHeight\n"
+                "                enabled: card.hovered\n"
+                "                opacity: card.hovered ? 1 : 0\n",
+                "                // tb323fu-touch-patch: persistent touch close button\n"
+                "                implicitWidth: Math.max(Style.space(34), closeMark.implicitWidth + Style.space(8))\n"
+                "                implicitHeight: Math.max(Style.space(34), closeMark.implicitHeight + Style.space(6))\n"
+                "                enabled: true\n"
+                "                opacity: 1\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/notifications/Service.qml",
+        [
+            (
+                "notif-skip-forget-archive",
+                "    if (key.indexOf(\"placeholder\") !== 0) storeClose(key, reason)\n",
+                "    if (key.indexOf(\"placeholder\") !== 0 && reason !== \"forget\") storeClose(key, reason) // tb323fu-touch-patch\n",
+            ),
+            (
+                "notif-forget-fn",
+                "  // A row that closes moves from live to history.\n"
+                "  function storeClose(key, reason) {\n",
+                "  // tb323fu-touch-patch: forget one notification by key\n"
+                "  function forgetNotification(name) {\n"
+                "    var key = String(name || \"\")\n"
+                "    if (!Store.KEY.test(key)) return \"none\"\n"
+                "    var exists = !!liveKeys[key] || !!Store.liveEntry(liveEntries, key)\n"
+                "        || historyEntries.some(function(entry) { return entry.key === key })\n"
+                "    if (!exists) return \"ok\"\n"
+                "    storeDrop(key)\n"
+                "    historyEntries = historyEntries.filter(function(entry) { return entry.key !== key })\n"
+                "    saveSoon(\"history\")\n"
+                "    closeToast(key, \"forget\", true)\n"
+                "    return \"ok\"\n"
+                "  }\n"
+                "\n"
+                "  // A row that closes moves from live to history.\n"
+                "  function storeClose(key, reason) {\n",
+            ),
+            (
+                "notif-forget-ipc",
+                "    function ping(): string { return \"ok\" }\n",
+                "    function ping(): string { return \"ok\" }\n"
+                "\n"
+                "    function forget(name: string): string { return service.forgetNotification(name) } // tb323fu-touch-patch\n",
+            ),
+        ],
+    ),
+    (
+        "usr/share/omarchy/shell/plugins/menu/Menu.qml",
+        [
+            (
+                "menu-swipe-back",
+                "      color: root.background\n"
+                "      borderSpec: root.borderSpec\n"
+                "      padding: root.contentMargin\n",
+                "      color: root.background\n"
+                "      borderSpec: root.borderSpec\n"
+                "      padding: root.contentMargin\n"
+                "\n"
+                "      // tb323fu-touch-patch: swipe right on menu card to go back\n"
+                "      readonly property bool canSwipeBack: root.activeMenu !== \"root\" && !root.dmenuActive && !root.deleteConfirmOpen\n"
+                "      property real swipeOffset: 0\n"
+                "      transform: Translate { x: card.swipeOffset }\n"
+                "      DragHandler {\n"
+                "        target: null\n"
+                "        enabled: card.canSwipeBack\n"
+                "        acceptedDevices: PointerDevice.TouchScreen\n"
+                "        xAxis.enabled: true\n"
+                "        yAxis.enabled: false\n"
+                "        onActiveTranslationChanged: if (active) card.swipeOffset = Math.max(0, activeTranslation.x)\n"
+                "        onActiveChanged: {\n"
+                "          if (!active) {\n"
+                "            var back = card.swipeOffset >= Style.space(72)\n"
+                "            card.swipeOffset = 0\n"
+                "            if (back) root.goBack()\n"
+                "          }\n"
+                "        }\n"
+                "      }\n",
+            ),
+        ],
+    ),
+]
+
+
+def atomic_write(path, content, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tb323fu.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def run_patcher(root_dir="/", mode="apply", keypad_source=None):
+    root = Path(root_dir)
+    keypad_src = Path(keypad_source) if keypad_source else (root / KEYPAD_SRC_REL)
+    keypad_dst = root / KEYPAD_DST_REL
+    pam_dst = root / "etc/pam.d/omarchy-lock-password"
+
+    report = {"applied": [], "already": [], "reverted": [], "warnings": [], "missing": []}
+
+    # 1. PAM lock auth file (create if missing; revert only if we created it).
+    if mode == "revert":
+        if pam_dst.is_file() and PAM_MARKER in pam_dst.read_text(encoding="utf-8", errors="replace"):
+            pam_dst.unlink()
+            report["reverted"].append("pam")
+    elif mode == "check":
+        if pam_dst.is_file():
+            report["already"].append("pam")
+        else:
+            report["missing"].append("pam")
+    else:
+        if pam_dst.is_file():
+            report["already"].append("pam")
+        else:
+            if mode == "apply":
+                atomic_write(pam_dst, PAM_CONTENT, 0o644)
+            report["applied"].append("pam")
+
+    # 2. Embedded lock keypad component.
+    if mode == "revert":
+        if keypad_dst.is_file():
+            keypad_dst.unlink()
+            report["reverted"].append("TouchKeypad.qml")
+    elif keypad_src.is_file():
+        want_keypad = keypad_src.read_text(encoding="utf-8")
+        have_keypad = keypad_dst.read_text(encoding="utf-8") if keypad_dst.is_file() else None
+        if have_keypad == want_keypad:
+            report["already"].append("TouchKeypad.qml")
+        elif mode == "check":
+            report["missing"].append("TouchKeypad.qml")
+        else:
+            if mode == "apply":
+                atomic_write(keypad_dst, want_keypad, 0o644)
+            report["applied"].append("TouchKeypad.qml")
+    else:
+        report["warnings"].append(f"keypad source missing: {keypad_src}")
+
+    # 3. Source patches.
+    for rel_path, hunks in FILE_PATCHES:
+        target = root / rel_path
+        if not target.is_file():
+            report["warnings"].append(f"target missing: {rel_path}")
+            continue
+        text = target.read_text(encoding="utf-8")
+        updated = text
+        changed = False
+        for name, orig, patched in hunks:
+            if mode == "revert":
+                if patched in updated:
+                    updated = updated.replace(patched, orig, 1)
+                    report["reverted"].append(name)
+                    changed = True
+                else:
+                    report["already"].append(name)
+            elif mode == "check":
+                if patched in updated:
+                    report["already"].append(name)
+                elif orig in updated:
+                    report["missing"].append(name)
+                else:
+                    report["warnings"].append(f"anchor mismatch: {name} in {rel_path}")
+            else:
+                if patched in updated:
+                    report["already"].append(name)
+                elif orig in updated:
+                    updated = updated.replace(orig, patched, 1)
+                    report["applied"].append(name)
+                    changed = True
+                else:
+                    report["warnings"].append(f"anchor mismatch: {name} in {rel_path}")
+
+        if changed and mode in ("apply", "revert"):
+            atomic_write(target, updated, target.stat().st_mode & 0o777)
+
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default="/", help="Target root prefix (default: /)")
+    parser.add_argument("--keypad-src", default=None, help="Override TouchKeypad.qml source path")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true", help="Exit 1 if any patch is missing")
+    group.add_argument("--dry-run", action="store_true", help="Show planned changes without writing")
+    group.add_argument("--revert", action="store_true", help="Revert applied patches")
+    args = parser.parse_args(argv)
+
+    mode = "check" if args.check else "dry-run" if args.dry_run else "revert" if args.revert else "apply"
+    rep = run_patcher(root_dir=args.root, mode=mode, keypad_source=args.keypad_src)
+    for w in rep["warnings"]:
+        print(f"tb323fu-apply-omarchy-touch: warning: {w}", file=sys.stderr)
+    print(
+        f"tb323fu-apply-omarchy-touch ({mode}): "
+        f"applied={len(rep['applied'])} already={len(rep['already'])} "
+        f"reverted={len(rep['reverted'])} missing={len(rep['missing'])} "
+        f"warnings={len(rep['warnings'])}"
+    )
+    if mode == "check" and rep["missing"]:
+        print(f"missing: {', '.join(rep['missing'])}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -900,5 +900,237 @@ esac
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
+class TestOmamobilePorts(unittest.TestCase):
+    def setUp(self):
+        self.plugins = TREE / "usr" / "share" / "tb323fu-omarchy" / "plugins"
+        self.rc = load_python_script("tb323fu_rightclick_om", BIN / "tb323fu-two-finger-rightclick")
+        self.patcher = load_python_script("tb323fu_apply_touch", BIN / "tb323fu-apply-omarchy-touch")
+        self.enabler = load_python_script("tb323fu_enable_plugins", BIN / "tb323fu-enable-shell-plugins")
+        self.winact = load_python_script("tb323fu_window_action", BIN / "tb323fu-window-action")
+        self.backact = load_python_script("tb323fu_back_action", BIN / "tb323fu-back-action")
+
+    def test_quicksettings_and_switcher_manifests_and_hygiene(self):
+        import re
+
+        for pid, entry_key in (("tb323fu.quicksettings", "panel"), ("tb323fu.switcher", "panel")):
+            pdir = self.plugins / pid
+            manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["id"], pid)
+            self.assertIn("panel", manifest["kinds"])
+            self.assertTrue((pdir / manifest["entryPoints"][entry_key]).is_file())
+            for f in pdir.iterdir():
+                if f.suffix not in (".qml", ".js", ".sh", ".json"):
+                    continue
+                for line in f.read_text(encoding="utf-8").splitlines():
+                    stripped = line.lstrip()
+                    if stripped.startswith(("//", "#")):
+                        continue
+                    self.assertNotIn("omamobile", line, f"Dangling omamobile runtime ref in {f.name}: {line}")
+
+        qs_dir = self.plugins / "tb323fu.quicksettings"
+        for sh in ("tile-state.sh", "tile-action.sh", "screenshot.sh"):
+            self.assertTrue(os.access(qs_dir / sh, os.X_OK), f"{sh} must be executable")
+        tiles_js = (qs_dir / "TilesModel.js").read_text(encoding="utf-8")
+        for expected_tile in ("wifi", "bluetooth", "rotation-lock", "trackpad", "keyboard", "torch", "bypass-charge", "refresh-rate", "sleep"):
+            self.assertIn(f'"{expected_tile}"', tiles_js)
+        self.assertIsNone(re.search(r'"(mobile-data|nfc|location|fingerprint|dictation|screen-record)"', tiles_js))
+
+    def test_apply_omarchy_touch_apply_idempotent_check_revert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create mock Omarchy 4.6.2 target files matching exact live anchors.
+            files = {
+                "usr/share/omarchy/shell/plugins/lock/LockView.qml": (
+                    "Item {\n"
+                    "    BorderSurface {\n"
+                    "      id: inputField\n"
+                    "      width: root.fieldWidth\n"
+                    "      height: root.fieldHeight\n"
+                    "      anchors.centerIn: parent\n"
+                    "    }\n"
+                    "    Text {\n"
+                    "      horizontalAlignment: Text.AlignHCenter\n"
+                    "    }\n"
+                    "  }\n"
+                    "}\n"
+                ),
+                "usr/share/omarchy/shell/plugins/polkit/PolkitAgent.qml": (
+                    "function refocus() {\n"
+                    "    if (fingerprintMode) keyCatcher.forceActiveFocus()\n"
+                    "    else passwordInput.forceActiveFocus()\n"
+                    "}\n"
+                    "Timer {\n"
+                    "    onTriggered: root.errorFlash = false\n"
+                    "}\n"
+                    "PanelWindow {\n"
+                    "    WlrLayershell.layer: WlrLayer.Overlay\n"
+                    "    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive\n"
+                    "    exclusionMode: ExclusionMode.Ignore\n"
+                    "}\n"
+                ),
+                "usr/share/omarchy/shell/plugins/notifications/Toast.qml": (
+                    "Item {\n"
+                    "  property var actions: []                   // what the sender put on the wire\n"
+                    "                text: card.ageText\n"
+                    "                color: card.dimColor\n"
+                    "                opacity: card.hovered ? 0 : 1\n"
+                    "                implicitWidth: closeMark.implicitWidth + Style.space(6)\n"
+                    "                implicitHeight: closeMark.implicitHeight\n"
+                    "                enabled: card.hovered\n"
+                    "                opacity: card.hovered ? 1 : 0\n"
+                    "}\n"
+                ),
+                "usr/share/omarchy/shell/plugins/notifications/Service.qml": (
+                    "    if (key.indexOf(\"placeholder\") !== 0) storeClose(key, reason)\n"
+                    "  // A row that closes moves from live to history.\n"
+                    "  function storeClose(key, reason) {\n"
+                    "  }\n"
+                    "  ShellIpc {\n"
+                    "    function ping(): string { return \"ok\" }\n"
+                    "  }\n"
+                ),
+                "usr/share/omarchy/shell/plugins/menu/Menu.qml": (
+                    "    BorderSurface {\n"
+                    "      id: card\n"
+                    "      color: root.background\n"
+                    "      borderSpec: root.borderSpec\n"
+                    "      padding: root.contentMargin\n"
+                    "    }\n"
+                ),
+            }
+            originals = {}
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+                originals[rel] = content
+
+            kp_src = TREE / "usr" / "share" / "tb323fu-omarchy" / "lock" / "TouchKeypad.qml"
+            rep1 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
+            self.assertEqual(rep1["warnings"], [])
+            self.assertEqual(len(rep1["applied"]), 14)
+            self.assertTrue((root / "etc/pam.d/omarchy-lock-password").is_file())
+            self.assertTrue((root / "usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml").is_file())
+
+            # Second pass is fully idempotent.
+            rep2 = self.patcher.run_patcher(root_dir=root, mode="apply", keypad_source=kp_src)
+            self.assertEqual(rep2["applied"], [])
+            self.assertEqual(rep2["warnings"], [])
+            self.assertEqual(len(rep2["already"]), 14)
+
+            # Check passes with 0 missing.
+            chk = self.patcher.run_patcher(root_dir=root, mode="check", keypad_source=kp_src)
+            self.assertEqual(chk["missing"], [])
+            self.assertEqual(chk["warnings"], [])
+
+            # Revert restores exact original contents and removes created files.
+            rev = self.patcher.run_patcher(root_dir=root, mode="revert", keypad_source=kp_src)
+            self.assertEqual(rev["warnings"], [])
+            self.assertFalse((root / "etc/pam.d/omarchy-lock-password").exists())
+            self.assertFalse((root / "usr/share/omarchy/shell/plugins/lock/TouchKeypad.qml").exists())
+            for rel, orig in originals.items():
+                self.assertEqual((root / rel).read_text(encoding="utf-8"), orig, rel)
+
+    def test_chromium_longpress_tracker_and_class_matching(self):
+        for cls in ("google-chrome", "chromium", "chromium-browser", "brave-browser", "chrome-web.whatsapp.com__-Default", "brave-app.hey.com__-Default"):
+            self.assertTrue(self.rc.is_chromium_window_class(cls), cls)
+        for cls in ("firefox", "Firefox", "foot", "org.gnome.Nautilus", "Alacritty", ""):
+            self.assertFalse(self.rc.is_chromium_window_class(cls), cls)
+
+        def feed_ev(tr, t, typ, code, val):
+            return tr.feed(t, typ, code, val)
+
+        # Still hold for 0.55s then clean lift fires.
+        tr = self.rc.LongPressTracker(1000, 1000, hold_s=0.5, slop_percent=3.0)
+        self.assertIsNone(feed_ev(tr, 1.0, 3, 57, 1))
+        self.assertIsNone(feed_ev(tr, 1.0, 3, 53, 400))
+        self.assertIsNone(feed_ev(tr, 1.0, 3, 54, 500))
+        self.assertIsNone(feed_ev(tr, 1.0, 0, 0, 0))
+        self.assertIsNone(feed_ev(tr, 1.55, 3, 57, -1))
+        self.assertEqual(feed_ev(tr, 1.55, 0, 0, 0), (400, 500))
+
+        # Short tap (0.2s) does not fire.
+        tr.reset()
+        feed_ev(tr, 2.0, 3, 57, 2)
+        feed_ev(tr, 2.0, 3, 53, 400)
+        feed_ev(tr, 2.0, 3, 54, 500)
+        feed_ev(tr, 2.0, 0, 0, 0)
+        feed_ev(tr, 2.2, 3, 57, -1)
+        self.assertIsNone(feed_ev(tr, 2.2, 0, 0, 0))
+
+        # Hold with drift past slop cancels.
+        tr.reset()
+        feed_ev(tr, 3.0, 3, 57, 3)
+        feed_ev(tr, 3.0, 3, 53, 400)
+        feed_ev(tr, 3.0, 3, 54, 500)
+        feed_ev(tr, 3.0, 0, 0, 0)
+        feed_ev(tr, 3.3, 3, 53, 450)
+        feed_ev(tr, 3.3, 0, 0, 0)
+        feed_ev(tr, 3.7, 3, 57, -1)
+        self.assertIsNone(feed_ev(tr, 3.7, 0, 0, 0))
+
+        # Hold interrupted by second finger cancels.
+        tr.reset()
+        feed_ev(tr, 4.0, 3, 57, 4)
+        feed_ev(tr, 4.0, 3, 53, 400)
+        feed_ev(tr, 4.0, 3, 54, 500)
+        feed_ev(tr, 4.0, 0, 0, 0)
+        feed_ev(tr, 4.2, 3, 47, 1)
+        feed_ev(tr, 4.2, 3, 57, 5)
+        feed_ev(tr, 4.2, 0, 0, 0)
+        feed_ev(tr, 4.7, 3, 57, -1)
+        feed_ev(tr, 4.7, 3, 47, 0)
+        feed_ev(tr, 4.7, 3, 57, -1)
+        self.assertIsNone(feed_ev(tr, 4.7, 0, 0, 0))
+
+    def test_enable_shell_plugins_and_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / ".config" / "omarchy"
+            cfg.mkdir(parents=True)
+            real_dir = cfg / "plugins" / "tb323fu.tablet-controls"
+            real_dir.mkdir(parents=True)
+            (real_dir / "keep.txt").write_text("user", encoding="utf-8")
+            shell_json = cfg / "shell.json"
+            original_bar = {"position": "top", "layout": {"left": [{"id": "omarchy.menu"}]}}
+            shell_json.write_text(json.dumps({"version": 1, "bar": original_bar, "plugins": []}), encoding="utf-8")
+
+            res = self.enabler.enable_plugins(home_dir=home, src_root=self.plugins)
+            self.assertEqual(res["skipped_real"], ["tb323fu.tablet-controls"])
+            self.assertIn("tb323fu.quicksettings", res["linked"])
+            self.assertIn("tb323fu.switcher", res["linked"])
+            self.assertTrue((real_dir / "keep.txt").is_file())
+            doc = json.loads(shell_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["bar"], original_bar)
+            self.assertEqual([p["id"] for p in doc["plugins"]], ["tb323fu.tablet-controls", "tb323fu.quicksettings", "tb323fu.switcher"])
+
+            # Idempotent second call.
+            res2 = self.enabler.enable_plugins(home_dir=home, src_root=self.plugins)
+            self.assertEqual(res2["linked"], [])
+            self.assertEqual(res2["added"], [])
+
+        cmds = self.winact.build_show_with_dispatches(
+            "abc123",
+            3,
+            client_a={"address": "0xabc123", "fullscreen": 1, "floating": True},
+            client_b={"address": "0xdef456", "fullscreen": 0, "floating": False},
+        )
+        self.assertTrue(any('hl.dsp.window.move({ window = "address:0xabc123", workspace = "3" })' in c for c in cmds))
+        self.assertTrue(any('hl.dsp.focus({ workspace = "3" })' in c for c in cmds))
+        self.assertEqual(
+            self.winact.build_own_screen_dispatches("abc123"),
+            [
+                'hl.dsp.window.move({ window = "address:0xabc123", workspace = "empty" })',
+                'hl.dsp.focus({ window = "address:0xabc123" })',
+            ],
+        )
+        layers = {"DSI-1": {"levels": {"3": [{"namespace": "tb323fu-quicksettings"}]}}}
+        self.assertEqual(self.backact.find_open_overlay_plugin(layers), "tb323fu.quicksettings")
+
+        lua = (TREE / "usr" / "share" / "tb323fu-omarchy" / "hypr-tablet.lua").read_text(encoding="utf-8")
+        for token in ("tb323fu.quicksettings", "tb323fu.switcher", "/usr/bin/tb323fu-back-action"):
+            self.assertIn(token, lua)
+
+
 if __name__ == "__main__":
     unittest.main()

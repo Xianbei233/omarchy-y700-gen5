@@ -249,13 +249,95 @@ BarWidget {
       width: parent.width
       spacing: Style.space(8)
 
-      Text {
-        textFormat: Text.PlainText
-        text: strings.t("title")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          width: Math.max(0, parent.width - quickHeaderActions.implicitWidth - Style.space(6))
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: strings.t("title")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+          elide: Text.ElideRight
+        }
+
+        Row {
+          id: quickHeaderActions
+          spacing: Style.space(4)
+          anchors.verticalCenter: parent.verticalCenter
+
+          BorderSurface {
+            width: Style.space(32)
+            height: Style.space(28)
+            radius: Style.spacing.labelGap
+            color: switcherBtnArea.containsMouse
+              ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+            borderSpec: Border.controlSpec(
+              switcherBtnArea.containsMouse ? "hover" : "normal",
+              Commons.Color.popups.text,
+              Commons.Color.accent
+            )
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "󰕮"
+              color: Commons.Color.popups.text
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            MouseArea {
+              id: switcherBtnArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                root.close()
+                root.execCmd("omarchy-shell -q shell toggle tb323fu.switcher")
+              }
+            }
+          }
+
+          BorderSurface {
+            width: Style.space(32)
+            height: Style.space(28)
+            radius: Style.spacing.labelGap
+            color: qsBtnArea.containsMouse
+              ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+              : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+            borderSpec: Border.controlSpec(
+              qsBtnArea.containsMouse ? "hover" : "normal",
+              Commons.Color.popups.text,
+              Commons.Color.accent
+            )
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "󰀻"
+              color: Commons.Color.popups.text
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            MouseArea {
+              id: qsBtnArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                root.close()
+                root.execCmd("omarchy-shell -q shell toggle tb323fu.quicksettings")
+              }
+            }
+          }
+        }
       }
 
       Text {

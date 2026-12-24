@@ -31,5 +31,7 @@
   "torch_off": "Torch Off",
   "settings": "Device Settings",
   "android": "Switch to Android",
-  "android_confirm": "Tap again to reboot into Android"
+  "android_confirm": "Tap again to reboot into Android",
+  "quicksettings": "Quick Settings",
+  "switcher": "App Switcher"
 }

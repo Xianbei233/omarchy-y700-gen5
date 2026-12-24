@@ -108,7 +108,7 @@ if hl.plugin and hl.plugin.hyprgrass then
     action = "workspace",
   })
 
-  -- Edge launchers: 1-finger bottom-up = OSK, 2-finger bottom-up = App Grid, top-down = Menu.
+  -- Edge launchers: 1-finger bottom-up = OSK, 2-finger bottom-up = App Grid, top-down = Quick Settings.
   hg.bind({
     pattern = { kind = "edge", origin = "down", direction = "up" },
     action = hl.dsp.exec_cmd("/usr/bin/tb323fu-osk-toggle"),
@@ -119,7 +119,17 @@ if hl.plugin and hl.plugin.hyprgrass then
   })
   hg.bind({
     pattern = { kind = "edge", origin = "up", direction = "down" },
-    action = hl.dsp.global("omarchy:menu.root"),
+    action = hl.dsp.exec_cmd("omarchy-shell -q shell toggle tb323fu.quicksettings"),
+  })
+
+  -- Horizontal inward edge swipes = smart Back (OSK -> overlay panel -> Escape).
+  hg.bind({
+    pattern = { kind = "edge", origin = "left", direction = "right" },
+    action = hl.dsp.exec_cmd("/usr/bin/tb323fu-back-action"),
+  })
+  hg.bind({
+    pattern = { kind = "edge", origin = "right", direction = "left" },
+    action = hl.dsp.exec_cmd("/usr/bin/tb323fu-back-action"),
   })
 
   -- Live edge sliders: left edge = brightness, right edge = volume (swipe UP to increase).
@@ -147,7 +157,7 @@ if hl.plugin and hl.plugin.hyprgrass then
   -- 3-finger window/shell controls.
   hg.bind({
     pattern = { kind = "swipe", fingers = 3, direction = "up" },
-    action = hl.dsp.exec_cmd("omarchy-shell omarchy.dock apps"),
+    action = hl.dsp.exec_cmd("omarchy-shell -q shell toggle tb323fu.switcher"),
   })
   hg.bind({
     pattern = { kind = "swipe", fingers = 3, direction = "down" },
@@ -192,6 +202,8 @@ o.rebind("XF86PowerOff", "Toggle screen / sleep", "/usr/bin/tb323fu-power-button
 -- Tablet hotkeys (for external keyboards or mapped buttons).
 o.bind("SUPER + SHIFT + K", "Toggle on-screen keyboard", "/usr/bin/tb323fu-osk-toggle")
 o.bind("SUPER + SHIFT + T", "Toggle virtual trackpad", "/usr/bin/tb323fu-trackpad-toggle")
+o.bind("SUPER + SHIFT + Q", "Toggle tablet quick settings", "omarchy-shell -q shell toggle tb323fu.quicksettings")
+o.bind("SUPER + SHIFT + S", "Toggle app switcher", "omarchy-shell -q shell toggle tb323fu.switcher")
 o.bind("SUPER + SHIFT + R", "Toggle auto-rotation lock", "/usr/bin/tb323fu-autorotate-toggle")
 o.bind("SUPER + SHIFT + F", "Cycle tablet refresh rate", "/usr/bin/tb323fu-refresh-cycle")
 

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Smart back action for TB323FU edge swipe gestures.
+
+Priority:
+1. Hide the Fcitx5 OSK if currently visible.
+2. Hide mapped tb323fu.quicksettings or tb323fu.switcher overlay layers.
+3. Otherwise send Escape via wtype.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+LAYER_TO_PLUGIN = {
+    "tb323fu-quicksettings": "tb323fu.quicksettings",
+    "tb323fu-wifi": "tb323fu.quicksettings",
+    "tb323fu-bluetooth": "tb323fu.quicksettings",
+    "tb323fu-switcher": "tb323fu.switcher",
+}
+
+
+def runtime_dir():
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def osk_visible(rt=None):
+    p = (Path(rt) if rt else runtime_dir()) / "tb323fu-osk.rect"
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def find_open_overlay_plugin(layers_data):
+    """Return the plugin id to hide if a TB323FU overlay layer is mapped."""
+    if not isinstance(layers_data, dict):
+        return None
+    for mon_data in layers_data.values():
+        levels = (mon_data or {}).get("levels") or {}
+        for level_key in ("3", "2"):
+            for layer in levels.get(level_key) or []:
+                ns = str((layer or {}).get("namespace") or "")
+                if ns in LAYER_TO_PLUGIN:
+                    return LAYER_TO_PLUGIN[ns]
+    return None
+
+
+def main():
+    if osk_visible():
+        subprocess.run(["/usr/bin/tb323fu-osk-toggle"], check=False, timeout=3)
+        return 0
+
+    if shutil.which("hyprctl"):
+        try:
+            res = subprocess.run(
+                ["hyprctl", "-j", "layers"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                plugin_id = find_open_overlay_plugin(json.loads(res.stdout))
+                if plugin_id:
+                    env = dict(os.environ)
+                    env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+                    subprocess.run(
+                        ["omarchy-shell", "-q", "shell", "hide", plugin_id],
+                        env=env,
+                        check=False,
+                        timeout=3,
+                    )
+                    return 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if shutil.which("wtype"):
+        subprocess.run(["wtype", "-k", "Escape"], check=False, timeout=2)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

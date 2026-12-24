@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Idempotently enable TB323FU Omarchy shell plugins for the current user.
+
+- Symlinks /usr/share/tb323fu-omarchy/plugins/tb323fu.* into ~/.config/omarchy/plugins/
+  without overwriting any user-owned real directory.
+- Ensures tb323fu.tablet-controls, tb323fu.quicksettings, and tb323fu.switcher
+  are present in ~/.config/omarchy/shell.json plugins[] without altering bar layout.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+PLUGIN_IDS = (
+    "tb323fu.tablet-controls",
+    "tb323fu.quicksettings",
+    "tb323fu.switcher",
+)
+
+
+def atomic_write(path, text):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(p)
+
+
+def enable_plugins(home_dir=None, src_root="/usr/share/tb323fu-omarchy/plugins", plugin_ids=PLUGIN_IDS):
+    home = Path(home_dir) if home_dir else Path.home()
+    src_base = Path(src_root)
+    plugins_dir = home / ".config" / "omarchy" / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+
+    linked = []
+    skipped_real = []
+    for pid in plugin_ids:
+        src = src_base / pid
+        dst = plugins_dir / pid
+        if not src.is_dir():
+            continue
+        if dst.is_symlink():
+            if os.readlink(dst) != str(src):
+                dst.unlink()
+                dst.symlink_to(src)
+                linked.append(pid)
+        elif dst.exists():
+            skipped_real.append(pid)
+        else:
+            dst.symlink_to(src)
+            linked.append(pid)
+
+    shell_json = home / ".config" / "omarchy" / "shell.json"
+    added = []
+    if shell_json.is_file():
+        doc = json.loads(shell_json.read_text(encoding="utf-8"))
+    else:
+        doc = {"version": 1, "plugins": []}
+
+    plugins = doc.get("plugins")
+    if not isinstance(plugins, list):
+        plugins = []
+        doc["plugins"] = plugins
+    existing = {str(p.get("id")) for p in plugins if isinstance(p, dict)}
+    for pid in plugin_ids:
+        if pid not in existing and (plugins_dir / pid).exists():
+            plugins.append({"id": pid})
+            existing.add(pid)
+            added.append(pid)
+
+    if added or not shell_json.is_file():
+        atomic_write(shell_json, json.dumps(doc, indent=2) + "\n")
+
+    return {"linked": linked, "skipped_real": skipped_real, "added": added}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", default=None, help="Override user home directory")
+    parser.add_argument("--src", default="/usr/share/tb323fu-omarchy/plugins", help="Plugin source root")
+    args = parser.parse_args(argv)
+    result = enable_plugins(home_dir=args.home, src_root=args.src)
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

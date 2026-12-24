@@ -31,5 +31,7 @@
   "torch_off": "手电筒关",
   "settings": "硬件高级设置",
   "android": "切回 Android",
-  "android_confirm": "再次点击确认切回 Android"
+  "android_confirm": "再次点击确认切回 Android",
+  "quicksettings": "快捷控制中心",
+  "switcher": "多任务切换"
 }

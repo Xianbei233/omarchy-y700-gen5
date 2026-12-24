@@ -47,7 +47,8 @@ package() {
 
   # Ensure executables carry 0755 permissions
   local _bin
-  for _bin in "${pkgdir}"/usr/bin/* "${pkgdir}"/usr/lib/systemd/system-sleep/*; do
+  for _bin in "${pkgdir}"/usr/bin/* "${pkgdir}"/usr/lib/systemd/system-sleep/* \
+              "${pkgdir}"/usr/share/tb323fu-omarchy/plugins/*/*.sh; do
     [ -f "${_bin}" ] && chmod 0755 "${_bin}"
   done
 

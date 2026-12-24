@@ -32,4 +32,8 @@
    - 参考并适配了 `hyprctl -j monitors` 动态面板几何检测、`omarchy-monitor-modeless.lock` `flock` 避让锁、Hyprland `.socket2.sock` `configreloaded` 后自动恢复方向、双指轻点右键守护进程（增加旋转坐标映射与 OSK/触控板防误触区域）以及悬浮虚拟触控板 `uinput` 注入器与 Quickshell 面板（改用静止全屏舞台 + `mask: Region` 防拖动漂移）。
 
 10. **[miner7222/gbl_root_baldur](https://github.com/miner7222/gbl_root_baldur)** 与 **LTBox**
-   - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。
+    - 提供 `baldur` 平台的免解 BL GBL Root 与 EDL 备份/恢复工具（本仓库不分发其二进制产物）。
+
+11. **[omamobile/omamobile](https://github.com/omamobile/omamobile)**（MIT）
+    - 拆分并适配了下拉快捷控制中心与通知栏（`tb323fu.quicksettings`）、多任务卡片切换器（`tb323fu.switcher`）、Chromium 系浏览器长按右键判定逻辑（并入 `tb323fu-two-finger-rightclick`）以及 Omarchy 4.6.2 触屏补丁思路（锁屏内嵌触屏键盘 + PAM 修复、Polkit 虚拟键盘兼容、通知滑动消除与 `forget` IPC、菜单右滑返回，见 `tb323fu-apply-omarchy-touch`）。
+    - **未引入** `squeekboard`（保留 Fcitx5 + 万象拼音 OSK）、未引入 `hypr/phone.lua` 强制单窗口最大化规则、也未替换现有桌面状态栏。
