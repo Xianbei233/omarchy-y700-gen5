@@ -63,6 +63,22 @@ else
   echo "trackpad=off"
 fi
 
+# camera (WirePlumber libcamera monitor; off by default to save ~300-440 mW)
+if have tb323fu-camera-toggle; then
+  cam_st=$(t tb323fu-camera-toggle status)
+  case "$cam_st" in
+    on|off) echo "camera=$cam_st" ;;
+    *) echo "camera=on" ;;
+  esac
+else
+  cam_conf="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d/90-tb323fu-disable-libcamera.conf"
+  if [ -f "$cam_conf" ] && grep -Eq 'monitor\.libcamera[[:space:]]*=[[:space:]]*disabled' "$cam_conf"; then
+    echo "camera=off"
+  else
+    echo "camera=on"
+  fi
+fi
+
 # TB323FU helperd status (torch, bypass charging, optional powerprofile fallback)
 if have tb323fu-ctl && have python3; then
   HAS_PP="${profile:+1}" t tb323fu-ctl --json status | python3 -I -c '

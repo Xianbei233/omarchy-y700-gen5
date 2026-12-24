@@ -155,6 +155,7 @@ Item {
       bluetooth: bluetooth.enabled,
       doNotDisturb: dnd.enabled,
       torch: torch.available ? torch.enabled : null,
+      camera: camera.enabled,
       rotationLocked: rotationLock.available ? rotationLock.enabled : null,
       trackpad: trackpad.enabled,
       bypassCharge: bypassCharge.available ? bypassCharge.enabled : null,
@@ -278,7 +279,7 @@ Item {
     "dark-theme": darkTheme, "night-light": nightLight, "stay-awake": stayAwake,
     "battery-saver": batterySaver, "screenshot": screenshot, "clipboard": clipboard,
     "sleep": sleepTile, "lock": lockTile, "airplane": airplane, "hotspot": hotspot,
-    "mic": mic
+    "mic": mic, "camera": camera
   })
 
   // ---------------------------------------------------------------- layout
@@ -547,6 +548,19 @@ Item {
   }
 
   PwObjectTracker { objects: mic.source ? [mic.source] : [] }
+
+  // Camera (WirePlumber libcamera monitor; off by default to avoid ~300-440 mW VCM drain).
+  QtObject {
+    id: camera
+    readonly property bool available: true
+    readonly property bool enabled: root.probedOn("camera", "camera")
+    readonly property string icon: enabled ? "󰄀" : "󰄄"
+    readonly property string status: enabled ? "On" : "Off · power save"
+    function toggle() {
+      root.runTileAction("camera", !enabled)
+      probeLater.restart()
+    }
+  }
 
   // Screenshot: the sheet slides away first so it isn't in the picture.
   QtObject {

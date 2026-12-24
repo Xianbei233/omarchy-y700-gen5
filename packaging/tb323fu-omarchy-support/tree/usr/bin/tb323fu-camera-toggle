@@ -1,0 +1,97 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Toggle TB323FU WirePlumber libcamera monitor to eliminate idle camera VCM power drain (~300-440 mW).
+set -u
+
+WP_CONF_DIR="${TB323FU_WP_CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d}"
+STATE_DIR="${TB323FU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tb323fu}"
+CONF_FILE="$WP_CONF_DIR/90-tb323fu-disable-libcamera.conf"
+MARKER_FILE="$STATE_DIR/camera-toggle-initialized"
+
+CMD="${1:-status}"
+NO_RESTART=0
+for arg in "$@"; do
+  if [ "$arg" = "--no-restart" ]; then
+    NO_RESTART=1
+  fi
+done
+
+is_disabled() {
+  [ -f "$CONF_FILE" ] && grep -Eq 'monitor\.libcamera[[:space:]]*=[[:space:]]*disabled' "$CONF_FILE"
+}
+
+print_status() {
+  if is_disabled; then
+    echo "off"
+  else
+    echo "on"
+  fi
+}
+
+restart_wp() {
+  [ "$NO_RESTART" -eq 0 ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl --user restart wireplumber >/dev/null 2>&1 || true
+}
+
+mark_initialized() {
+  mkdir -p "$STATE_DIR"
+  : > "$MARKER_FILE"
+}
+
+write_off() {
+  mkdir -p "$WP_CONF_DIR"
+  tmp="$CONF_FILE.tmp.$$"
+  cat > "$tmp" <<'EOF'
+# TB323FU power saving: disable WirePlumber's libcamera monitor by default.
+# Holding the camera subdevs open keeps dw9719 (5-000c) plus vreg_l6b_2p8 and
+# vreg_l10b_1p8 powered continuously (~300-440 mW idle drain).
+# Re-enable with: tb323fu-camera-toggle on (or the Quick Settings Camera tile).
+wireplumber.profiles = {
+  main = {
+    monitor.libcamera = disabled
+  }
+}
+EOF
+  mv "$tmp" "$CONF_FILE"
+  mark_initialized
+  restart_wp
+  echo "off"
+}
+
+write_on() {
+  rm -f "$CONF_FILE"
+  mark_initialized
+  restart_wp
+  echo "on"
+}
+
+case "$CMD" in
+  status)
+    print_status
+    ;;
+  off)
+    write_off
+    ;;
+  on)
+    write_on
+    ;;
+  toggle)
+    if is_disabled; then
+      write_on
+    else
+      write_off
+    fi
+    ;;
+  init-default)
+    if [ -e "$MARKER_FILE" ]; then
+      print_status
+    else
+      write_off
+    fi
+    ;;
+  *)
+    echo "usage: tb323fu-camera-toggle [status|on|off|toggle|init-default] [--no-restart]" >&2
+    exit 2
+    ;;
+esac

@@ -29,7 +29,8 @@ var CATALOG = [
   { id: "lock", label: "Lock" },
   { id: "airplane", label: "Airplane mode" },
   { id: "hotspot", label: "Hotspot" },
-  { id: "mic", label: "Microphone" }
+  { id: "mic", label: "Microphone" },
+  { id: "camera", label: "Camera" }
 ]
 
 // 16 live tiles = 2 clean pages of 8; first 4 form the collapsed quick row.

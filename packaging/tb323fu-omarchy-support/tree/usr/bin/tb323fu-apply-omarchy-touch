@@ -24,7 +24,9 @@ Flags:
 """
 
 import argparse
+import os
 from pathlib import Path
+import pwd
 import sys
 
 PAM_MARKER = "# tb323fu-touch-patch: lock-password PAM"
@@ -546,6 +548,73 @@ def atomic_write(path, content, mode=0o644):
     tmp.replace(path)
 
 
+CAMERA_DISABLE_CONF = """# TB323FU power saving: disable WirePlumber's libcamera monitor by default.
+# Holding the camera subdevs open keeps dw9719 (5-000c) plus vreg_l6b_2p8 and
+# vreg_l10b_1p8 powered continuously (~300-440 mW idle drain).
+# Re-enable with: tb323fu-camera-toggle on (or the Quick Settings Camera tile).
+wireplumber.profiles = {
+  main = {
+    monitor.libcamera = disabled
+  }
+}
+"""
+
+
+def _chown_tree(path, uid, gid, stop_at=None):
+    if uid is None or gid is None:
+        return
+    cur = path
+    while True:
+        try:
+            os.chown(cur, uid, gid)
+        except OSError:
+            break
+        if stop_at is not None and cur == stop_at:
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def seed_camera_power_default(wp_conf_dir=None, state_dir=None, mode="apply"):
+    """Seed default-off WirePlumber libcamera config once without overriding user choice."""
+    uid = gid = None
+    home = None
+    if wp_conf_dir is None or state_dir is None:
+        if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+            try:
+                pw = pwd.getpwnam(os.environ["SUDO_USER"])
+                home = Path(pw.pw_dir)
+                uid, gid = pw.pw_uid, pw.pw_gid
+            except KeyError:
+                return "skipped"
+        else:
+            home = Path.home()
+        if wp_conf_dir is None:
+            xdg_cfg = os.environ.get("XDG_CONFIG_HOME") if uid is None else None
+            wp_conf_dir = (Path(xdg_cfg) if xdg_cfg else home / ".config") / "wireplumber" / "wireplumber.conf.d"
+        if state_dir is None:
+            xdg_state = os.environ.get("XDG_STATE_HOME") if uid is None else None
+            state_dir = (Path(xdg_state) if xdg_state else home / ".local" / "state") / "tb323fu"
+
+    wp_conf_dir = Path(wp_conf_dir)
+    state_dir = Path(state_dir)
+    conf_file = wp_conf_dir / "90-tb323fu-disable-libcamera.conf"
+    marker_file = state_dir / "camera-toggle-initialized"
+
+    if marker_file.exists():
+        return "already"
+    if mode != "apply":
+        return "missing"
+
+    atomic_write(conf_file, CAMERA_DISABLE_CONF, 0o644)
+    atomic_write(marker_file, "", 0o644)
+    if home is not None and uid is not None and gid is not None:
+        _chown_tree(conf_file, uid, gid, stop_at=home / ".config")
+        _chown_tree(marker_file, uid, gid, stop_at=home / ".local")
+    return "applied"
+
+
 def run_patcher(root_dir="/", mode="apply", keypad_source=None):
     root = Path(root_dir)
     keypad_src = Path(keypad_source) if keypad_source else (root / KEYPAD_SRC_REL)
@@ -643,6 +712,12 @@ def main(argv=None):
 
     mode = "check" if args.check else "dry-run" if args.dry_run else "revert" if args.revert else "apply"
     rep = run_patcher(root_dir=args.root, mode=mode, keypad_source=args.keypad_src)
+    if mode == "apply" and Path(args.root).resolve() == Path("/"):
+        cam_state = seed_camera_power_default(mode="apply")
+        if cam_state == "applied":
+            rep["applied"].append("camera-power-default")
+        elif cam_state == "already":
+            rep["already"].append("camera-power-default")
     for w in rep["warnings"]:
         print(f"tb323fu-apply-omarchy-touch: warning: {w}", file=sys.stderr)
     print(

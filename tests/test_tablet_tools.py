@@ -1168,7 +1168,7 @@ class TestOmamobilePorts(unittest.TestCase):
         for sh in ("tile-state.sh", "tile-action.sh", "screenshot.sh"):
             self.assertTrue(os.access(qs_dir / sh, os.X_OK), f"{sh} must be executable")
         tiles_js = (qs_dir / "TilesModel.js").read_text(encoding="utf-8")
-        for expected_tile in ("wifi", "bluetooth", "rotation-lock", "trackpad", "keyboard", "torch", "bypass-charge", "refresh-rate", "sleep"):
+        for expected_tile in ("wifi", "bluetooth", "rotation-lock", "trackpad", "keyboard", "torch", "bypass-charge", "refresh-rate", "sleep", "camera"):
             self.assertIn(f'"{expected_tile}"', tiles_js)
         self.assertIsNone(re.search(r'"(mobile-data|nfc|location|fingerprint|dictation|screen-record)"', tiles_js))
 
@@ -1808,6 +1808,52 @@ class TestScreenPowerDoubleTapAndBattery(unittest.TestCase):
             self.assertEqual(kv["health"], "100%")
             self.assertEqual(kv["ac"], "true")
             self.assertTrue(int(kv["time"]) > 900)
+
+    def test_camera_toggle_and_default_seeding(self):
+        script = str(BIN / "tb323fu-camera-toggle")
+        self.assertTrue(os.access(script, os.X_OK), "tb323fu-camera-toggle must be executable")
+        with tempfile.TemporaryDirectory() as tmp:
+            wp_dir = Path(tmp) / "wp"
+            st_dir = Path(tmp) / "state"
+            env = dict(
+                os.environ,
+                TB323FU_WP_CONF_DIR=str(wp_dir),
+                TB323FU_STATE_DIR=str(st_dir),
+            )
+            conf = wp_dir / "90-tb323fu-disable-libcamera.conf"
+            marker = st_dir / "camera-toggle-initialized"
+
+            # Initial status is on (no config file yet).
+            self.assertEqual(subprocess.check_output([script, "status"], env=env, text=True).strip(), "on")
+            # init-default writes disabled config and marker once.
+            self.assertEqual(subprocess.check_output([script, "init-default", "--no-restart"], env=env, text=True).strip(), "off")
+            self.assertTrue(conf.is_file())
+            self.assertIn("monitor.libcamera = disabled", conf.read_text(encoding="utf-8"))
+            self.assertTrue(marker.exists())
+            self.assertEqual(subprocess.check_output([script, "status"], env=env, text=True).strip(), "off")
+
+            # Turning camera on removes config but keeps marker so init-default won't revert it.
+            self.assertEqual(subprocess.check_output([script, "on", "--no-restart"], env=env, text=True).strip(), "on")
+            self.assertFalse(conf.exists())
+            self.assertTrue(marker.exists())
+            self.assertEqual(subprocess.check_output([script, "init-default", "--no-restart"], env=env, text=True).strip(), "on")
+            self.assertFalse(conf.exists())
+
+            # toggle flips on -> off -> on.
+            self.assertEqual(subprocess.check_output([script, "toggle", "--no-restart"], env=env, text=True).strip(), "off")
+            self.assertEqual(subprocess.check_output([script, "toggle", "--no-restart"], env=env, text=True).strip(), "on")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wp_dir = Path(tmp) / "wp"
+            st_dir = Path(tmp) / "state"
+            self.assertEqual(self.patcher.seed_camera_power_default(wp_dir, st_dir, mode="check"), "missing")
+            self.assertEqual(self.patcher.seed_camera_power_default(wp_dir, st_dir, mode="apply"), "applied")
+            self.assertTrue((wp_dir / "90-tb323fu-disable-libcamera.conf").is_file())
+            self.assertEqual(self.patcher.seed_camera_power_default(wp_dir, st_dir, mode="apply"), "already")
+            # User removes conf to re-enable camera; seeding respects marker and does not recreate it.
+            (wp_dir / "90-tb323fu-disable-libcamera.conf").unlink()
+            self.assertEqual(self.patcher.seed_camera_power_default(wp_dir, st_dir, mode="apply"), "already")
+            self.assertFalse((wp_dir / "90-tb323fu-disable-libcamera.conf").exists())
 
 
 if __name__ == "__main__":

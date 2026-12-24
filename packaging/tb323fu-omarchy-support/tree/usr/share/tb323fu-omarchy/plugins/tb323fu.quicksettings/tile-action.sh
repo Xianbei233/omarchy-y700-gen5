@@ -91,6 +91,9 @@ case $tile in
   refresh-rate)
     exec /usr/bin/tb323fu-refresh-cycle
     ;;
+  camera)
+    exec /usr/bin/tb323fu-camera-toggle "$want"
+    ;;
   *)
     echo "tile-action.sh: unknown tile $tile" >&2
     exit 2
