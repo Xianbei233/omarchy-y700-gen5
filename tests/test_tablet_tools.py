@@ -541,6 +541,175 @@ class TestFcitx5Osk(unittest.TestCase):
             self.mod.save_osk_state(path, saved)
             self.assertEqual(self.mod.load_osk_state(path), saved)
 
+    def test_omarchy_theme_parsing_dark_and_light_and_css(self):
+        gruvbox_colors = """
+mode = "dark"
+accent = "#7daea3"
+selection = "#504945"
+muted = "#665c54"
+background = "#282828"
+dark_background = "#1e1e1e"
+darker_background = "#161616"
+lighter_background = "#3c3836"
+foreground = "#d4be98"
+dark_foreground = "#7c6f64"
+bright_foreground = "#d4be98"
+red = "#ea6962"
+green = "#a9b665"
+"""
+        shell_toml = """
+[hyprland]
+active-border = "#7daea3"
+
+[popups]
+border = "hyprland.active-border"
+"""
+        latte_colors = """
+mode = "light"
+accent = "#1e66f5"
+selection = "#ccd0da"
+muted = "#acb0be"
+background = "#eff1f5"
+dark_background = "#e3e4e8"
+darker_background = "#d7d8dc"
+lighter_background = "#dce0e8"
+foreground = "#4c4f69"
+dark_foreground = "#9ca0b0"
+bright_foreground = "#4c4f69"
+red = "#d20f39"
+green = "#40a02b"
+"""
+        parsed_dark = self.mod.parse_omarchy_colors_toml(gruvbox_colors)
+        self.assertEqual(parsed_dark["mode"], "dark")
+        self.assertEqual(parsed_dark["accent"], "#7daea3")
+        parsed_shell = self.mod.parse_omarchy_shell_toml(shell_toml)
+        self.assertEqual(parsed_shell["popups.border"], "hyprland.active-border")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "theme"
+            tdir.mkdir()
+            (tdir / "colors.toml").write_text(gruvbox_colors, encoding="utf-8")
+            (tdir / "shell.toml").write_text(shell_toml, encoding="utf-8")
+            dark_theme = self.mod.resolve_omarchy_theme(
+                theme_dir=tdir,
+                user_shell_toml=Path(tmp) / "none.toml",
+                rounding=0,
+                font_family="Maple Mono NF CN",
+            )
+            self.assertFalse(dark_theme["is_light"])
+            self.assertEqual(dark_theme["key_bg"], "#3c3836")
+            self.assertEqual(dark_theme["outer_border"], "#7daea3")
+            self.assertEqual(dark_theme["outer_radius"], 0)
+            self.assertEqual(dark_theme["enter_fg"], "#161616")
+            css = self.mod.build_theme_css(dark_theme).decode("utf-8")
+            self.assertIn("Maple Mono NF CN", css)
+            self.assertIn("#3c3836", css)
+            self.assertIn("#7daea3", css)
+            self.assertNotIn("backdrop-filter", css)
+            self.assertNotIn("var(--", css)
+
+            (tdir / "colors.toml").write_text(latte_colors, encoding="utf-8")
+            light_theme = self.mod.resolve_omarchy_theme(
+                theme_dir=tdir,
+                user_shell_toml=Path(tmp) / "none.toml",
+                rounding=8,
+                font_family="Maple Mono NF CN",
+            )
+            self.assertTrue(light_theme["is_light"])
+            # Light themes must use brighter background for keycaps, darker_background for fn keys
+            self.assertEqual(light_theme["key_bg"], "#eff1f5")
+            self.assertEqual(light_theme["key_fn_bg"], "#d7d8dc")
+            self.assertEqual(light_theme["outer_radius"], 8)
+            self.assertEqual(light_theme["enter_fg"], "#ffffff")
+
+    def test_gboard_layout_coverage(self):
+        letters = set()
+        digit_hints = set()
+        for ch, hint in self.mod.GBOARD_ABC_ROW1:
+            letters.add(ch)
+            digit_hints.add(hint)
+            self.mod.resolve_key_event(ch)
+            self.mod.resolve_key_event(hint)
+        for ch, hint in self.mod.GBOARD_ABC_ROW2 + self.mod.GBOARD_ABC_ROW3:
+            letters.add(ch)
+            self.mod.resolve_key_event(ch)
+            self.mod.resolve_key_event(hint)
+        self.assertEqual(letters, set("abcdefghijklmnopqrstuvwxyz"))
+        self.assertEqual(digit_hints, set("1234567890"))
+
+        sym_tokens = (
+            self.mod.GBOARD_SYM1_ROW1
+            + self.mod.GBOARD_SYM1_ROW2
+            + self.mod.GBOARD_SYM1_ROW3
+            + self.mod.GBOARD_SYM2_ROW1
+            + self.mod.GBOARD_SYM2_ROW2
+            + self.mod.GBOARD_SYM2_ROW3
+            + [",", "."]
+        )
+        for tok in sym_tokens:
+            self.mod.resolve_key_event(tok)
+        expected_punct = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+        self.assertTrue(set("0123456789").issubset(set(sym_tokens)))
+        self.assertTrue(expected_punct.issubset(set(sym_tokens)))
+
+        for tok in self.mod.GBOARD_FN_KEYS + self.mod.GBOARD_FN2_KEYS:
+            self.mod.resolve_key_event(tok)
+
+    def test_clipboard_store_merge_pin_delete_and_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = Path(tmp) / "clipboard-history.json"
+            store_path = Path(tmp) / "clipboard-pins.json"
+            hist_data = [
+                {"type": "text", "text": "hello world\nsecond line"},
+                {"type": "text", "text": "   "},
+                {"type": "text", "text": "duplicate"},
+                {"type": "text", "text": "duplicate"},
+                {"type": "image", "path": "/tmp/shot.png", "mime": "image/png", "capturedAt": "12:30"},
+            ]
+            hist_path.write_text(json.dumps(hist_data), encoding="utf-8")
+            loaded = self.mod.load_omarchy_clipboard_history(hist_path)
+            self.assertEqual(len(loaded), 3)
+
+            store = self.mod.load_clipboard_store(store_path)
+            # Pin duplicate, hide first? First test pin order
+            self.assertTrue(self.mod.toggle_clipboard_pin(store, {"type": "text", "text": "duplicate"}))
+            self.mod.save_clipboard_store(store_path, store)
+            reloaded_store = self.mod.load_clipboard_store(store_path)
+            self.assertEqual(len(reloaded_store["pins"]), 1)
+
+            merged, changed = self.mod.merge_clipboard_entries(loaded, reloaded_store)
+            self.assertFalse(changed)
+            self.assertEqual(merged[0]["entry"]["text"], "duplicate")
+            self.assertTrue(merged[0]["pinned"])
+            self.assertEqual(len(merged), 3)
+
+            # Delete unpinned image -> hidden; delete pin -> unpinned
+            self.mod.delete_clipboard_entry(reloaded_store, loaded[2], pinned=False)
+            merged2, _ = self.mod.merge_clipboard_entries(loaded, reloaded_store)
+            self.assertEqual(len(merged2), 2)
+
+            # Auto-unhide when dismissed item becomes newest history[0]
+            fresh_hist = [loaded[2], loaded[0]]
+            merged3, changed3 = self.mod.merge_clipboard_entries(fresh_hist, reloaded_store)
+            self.assertTrue(changed3)
+            self.assertEqual(merged3[1]["entry"]["type"], "image")
+
+            self.mod.delete_clipboard_entry(reloaded_store, {"type": "text", "text": "duplicate"}, pinned=True)
+            self.assertEqual(reloaded_store["pins"], [])
+
+            # Previews
+            p_txt, m_txt = self.mod.format_clipboard_preview({"type": "text", "text": "a\n  b"})
+            self.assertEqual(p_txt, "a b")
+            self.assertEqual(m_txt, "5 字")
+            p_file, m_file = self.mod.format_clipboard_preview({"type": "text", "text": "file:///home/u/test%20doc.pdf"})
+            self.assertEqual(p_file, "test doc.pdf")
+            self.assertEqual(m_file, "文件")
+            p_img, m_img = self.mod.format_clipboard_preview(
+                {"type": "image", "path": "/tmp/x.png", "mime": "image/png", "capturedAt": "14:05"}
+            )
+            self.assertEqual(p_img, "图片 · 14:05")
+            self.assertEqual(m_img, "PNG")
+
 
 class TestPowerAndIdle(unittest.TestCase):
     def test_hypridle_config_has_dim_dpms_and_suspend(self):
@@ -859,6 +1028,29 @@ class TestTrackpadAndRightClick(unittest.TestCase):
             (Path(tmp) / "tb323fu-trackpad.rect").write_text("400 300 250 180\n", encoding="utf-8")
             rects = self.rc.load_excluded_rects(tmp)
             self.assertEqual(rects, [(10.0, 20.0, 300.0, 200.0), (400.0, 300.0, 250.0, 180.0)])
+
+    def test_trackpad_qml_omarchy_theme_and_hitbox_contracts(self):
+        qml_path = TREE / "usr" / "share" / "tb323fu-omarchy" / "trackpad" / "shell.qml"
+        qml = qml_path.read_text(encoding="utf-8")
+        for token in (
+            "theme.generation",
+            "colors.toml",
+            "shell.toml",
+            "decoration:rounding",
+            'fontFamily: "monospace"',
+            "tb323fu-trackpad.rect",
+            "DEADZONE ",
+            '"GEOM"',
+            '"HOLD"',
+            '"CLOSE"',
+            "height: 34",
+            "height: 36",
+            "width: 36",
+            "rightMargin: 4",
+            "bottomMargin: 8",
+            "Canvas {",
+        ):
+            self.assertIn(token, qml)
 
 
 class TestCheckTabletPreflight(unittest.TestCase):

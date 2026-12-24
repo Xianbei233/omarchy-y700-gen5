@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Native Wayland wlr-layer-shell Fcitx5 virtual keyboard for TB323FU (Omarchy 4.6.2).
 
+Styled dynamically from Omarchy's live theme (`colors.toml`, `shell.toml`, active font,
+and Hyprland `decoration:rounding`) with an Android Gboard-inspired layout and an
+integrated clipboard panel backed by `~/.local/state/omarchy/clipboard-history.json`.
+
 Runs on WlrLayer.OVERLAY with WlrKeyboardFocus.NONE so tapping keys works cleanly above
 Omarchy's full-screen Overlay panels (e.g. Wi-Fi password prompts in omarchy.network)
 without triggering dismissArea clicks or stealing keyboard focus.
@@ -12,18 +16,25 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 MAX_CANDIDATES = 40
 MIN_FLOAT_WIDTH = 340
 MAX_FLOAT_WIDTH = 860
 FLOAT_STEP = 50
+MAX_CLIPBOARD_ITEMS = 40
+MAX_CLIPBOARD_PINS = 30
+MAX_CLIPBOARD_HIDDEN = 200
+LONG_PRESS_MS = 380
 
 LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
 
@@ -46,6 +57,53 @@ MOD_ALT = 8
 
 # XKB keycode offset from Linux evdev keycodes.
 XKB_OFFSET = 8
+
+VALID_PAGES = ("abc", "sym", "sym2", "fn", "fn2", "clip")
+
+# Gboard-inspired keyboard layout constants (token, long_press_hint)
+GBOARD_NUM_ROW: List[str] = list("1234567890")
+GBOARD_ABC_ROW1: List[Tuple[str, str]] = [
+    ("q", "1"), ("w", "2"), ("e", "3"), ("r", "4"), ("t", "5"),
+    ("y", "6"), ("u", "7"), ("i", "8"), ("o", "9"), ("p", "0"),
+]
+GBOARD_ABC_ROW2: List[Tuple[str, str]] = [
+    ("a", "@"), ("s", "#"), ("d", "$"), ("f", "_"), ("g", "&"),
+    ("h", "-"), ("j", "+"), ("k", "("), ("l", ")"),
+]
+GBOARD_ABC_ROW3: List[Tuple[str, str]] = [
+    ("z", "*"), ("x", '"'), ("c", "'"), ("v", ":"),
+    ("b", ";"), ("n", "!"), ("m", "?"),
+]
+
+GBOARD_SYM1_ROW1: List[str] = list("1234567890")
+GBOARD_SYM1_ROW2: List[str] = list("@#$_&-+()/")
+GBOARD_SYM1_ROW3: List[str] = list("*\"':;!?")
+
+GBOARD_SYM2_ROW1: List[str] = list("~`|^%={}[]")
+GBOARD_SYM2_ROW2: List[str] = list("<>\\/_-+()&")
+GBOARD_SYM2_ROW3: List[str] = list("!@#$*'\"")
+
+GBOARD_FN_KEYS: List[str] = ["Escape", "Tab", "Prior", "Next", "Home", "Up", "End", "Delete", "Left", "Down", "Right"]
+GBOARD_FN2_KEYS: List[str] = [f"F{i}" for i in range(1, 13)]
+
+DEFAULT_OMARCHY_COLORS: Dict[str, str] = {
+    "mode": "dark",
+    "background": "#282828",
+    "dark_background": "#1e1e1e",
+    "darker_background": "#161616",
+    "lighter_background": "#3c3836",
+    "selection": "#504945",
+    "muted": "#665c54",
+    "foreground": "#d4be98",
+    "dark_foreground": "#7c6f64",
+    "light_foreground": "#bdae93",
+    "bright_foreground": "#d4be98",
+    "accent": "#7daea3",
+    "red": "#ea6962",
+    "yellow": "#d8a657",
+    "green": "#a9b665",
+    "blue": "#7daea3",
+}
 
 DBUS_XML = f"""
 <node>
@@ -84,6 +142,9 @@ OSK_CTRL_XML = f"""
   <interface name="{OSK_CTRL_IFACE}">
     <method name="SetMode">
       <arg type="s" name="mode" direction="in"/>
+    </method>
+    <method name="SetPage">
+      <arg type="s" name="page" direction="in"/>
     </method>
     <method name="SetFloatGeometry">
       <arg type="i" name="width" direction="in"/>
@@ -223,6 +284,989 @@ XKB_PUNCT_NAMES: Dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Omarchy Live Theme Helpers
+# ---------------------------------------------------------------------------
+
+_HEX_RE = re.compile(r"^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$")
+_HEX_KV_RE = re.compile(
+    r'^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"(#[0-9A-Fa-f]{3,6})"|\'(#[0-9A-Fa-f]{3,6})\'|(#[0-9A-Fa-f]{3,6}))(?:\s*(?:#.*)?$)'
+)
+_MODE_KV_RE = re.compile(r'^\s*mode\s*=\s*["\']?(dark|light)["\']?\s*(?:#.*)?$', re.IGNORECASE)
+
+
+def _normalize_hex(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    m = _HEX_RE.match(s)
+    if not m:
+        return None
+    body = m.group(1)
+    if len(body) == 3:
+        body = "".join(ch * 2 for ch in body)
+    return f"#{body.lower()}"
+
+
+def _hex_to_rgb(hex_str: str) -> Tuple[int, int, int]:
+    norm = _normalize_hex(hex_str) or "#282828"
+    return (int(norm[1:3], 16), int(norm[3:5], 16), int(norm[5:7], 16))
+
+
+def _rgba(hex_str: str, alpha: float) -> str:
+    r, g, b = _hex_to_rgb(hex_str)
+    a = max(0.0, min(1.0, float(alpha)))
+    return f"rgba({r}, {g}, {b}, {a:.3f})"
+
+
+def _relative_luminance(hex_str: str) -> float:
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = _hex_to_rgb(hex_str)
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_fg(bg_hex: str, dark_hex: str, light_hex: str = "#ffffff") -> str:
+    return dark_hex if _relative_luminance(bg_hex) > 0.36 else light_hex
+
+
+def parse_omarchy_colors_toml(raw: str) -> Dict[str, str]:
+    """Parse Omarchy ``colors.toml`` into a normalized color dictionary."""
+    out = dict(DEFAULT_OMARCHY_COLORS)
+    parsed: Dict[str, Any] = {}
+    if raw:
+        try:
+            doc = tomllib.loads(raw)
+            if isinstance(doc, dict):
+                parsed = doc
+        except Exception:
+            for line in raw.splitlines():
+                mm = _MODE_KV_RE.match(line)
+                if mm:
+                    parsed["mode"] = mm.group(1).lower()
+                    continue
+                km = _HEX_KV_RE.match(line)
+                if km:
+                    parsed[km.group(1)] = km.group(2) or km.group(3) or km.group(4)
+
+    mode = str(parsed.get("mode", "")).strip().lower()
+    if mode in ("dark", "light"):
+        out["mode"] = mode
+    else:
+        bg_candidate = _normalize_hex(parsed.get("background") or parsed.get("color0"))
+        if bg_candidate is not None:
+            out["mode"] = "light" if _relative_luminance(bg_candidate) >= 0.5 else "dark"
+
+    alias_map = {
+        "background": ("background", "color0"),
+        "dark_background": ("dark_background", "darker_background", "background", "color0"),
+        "darker_background": ("darker_background", "dark_background", "background", "color0"),
+        "lighter_background": ("lighter_background", "selection", "background", "color0"),
+        "selection": ("selection", "lighter_background", "color8"),
+        "muted": ("muted", "dark_foreground", "color8"),
+        "foreground": ("foreground", "color7"),
+        "dark_foreground": ("dark_foreground", "muted", "color8"),
+        "light_foreground": ("light_foreground", "foreground", "color7"),
+        "bright_foreground": ("bright_foreground", "foreground", "color15", "color7"),
+        "accent": ("accent", "blue", "color4"),
+        "red": ("red", "color1"),
+        "yellow": ("yellow", "color3"),
+        "green": ("green", "color2"),
+        "blue": ("blue", "accent", "color4"),
+    }
+    for target, keys in alias_map.items():
+        for k in keys:
+            hx = _normalize_hex(parsed.get(k))
+            if hx is not None:
+                out[target] = hx
+                break
+    return out
+
+
+def parse_omarchy_shell_toml(raw: str) -> Dict[str, str]:
+    """Parse Omarchy ``shell.toml`` into a flat ``'section.key': value`` dict."""
+    flat: Dict[str, str] = {}
+    if not raw:
+        return flat
+    try:
+        doc = tomllib.loads(raw)
+        if isinstance(doc, dict):
+            for section, entries in doc.items():
+                if isinstance(entries, dict):
+                    for key, val in entries.items():
+                        if isinstance(val, (str, int, float, bool)):
+                            flat[f"{section}.{key}"] = str(val)
+            return flat
+    except Exception:
+        pass
+
+    section = ""
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec_m = re.match(r"^\[([A-Za-z0-9_-]+)\]\s*(?:#.*)?$", line)
+        if sec_m:
+            section = sec_m.group(1)
+            continue
+        if not section or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = re.sub(r"\s+#.*$", "", v).strip().strip('"').strip("'")
+        if k and v:
+            flat[f"{section}.{k}"] = v
+    return flat
+
+
+def _resolve_shell_color(
+    token: Optional[str],
+    shell_vals: Dict[str, str],
+    colors: Dict[str, str],
+    fallback: str,
+) -> str:
+    seen = set()
+    cur = (token or "").strip()
+    while cur and cur not in seen:
+        seen.add(cur)
+        parts = [p for p in cur.split() if not re.match(r"^-?\d+(?:\.\d+)?deg$", p)]
+        if not parts:
+            break
+        first = parts[0]
+        low = first.lower()
+        if low in ("foreground", "text"):
+            return colors["foreground"]
+        if low == "accent":
+            return colors["accent"]
+        if low == "urgent":
+            return colors["red"]
+        if low == "muted":
+            return colors["muted"]
+        if low == "background":
+            return colors["background"]
+        hx = _normalize_hex(first)
+        if hx is not None:
+            return hx
+        if first in shell_vals and shell_vals[first] != cur:
+            cur = shell_vals[first].strip()
+            continue
+        break
+    return fallback
+
+
+def resolve_omarchy_theme(
+    theme_dir: Optional[Path] = None,
+    user_shell_toml: Optional[Path] = None,
+    rounding: Optional[int] = None,
+    font_family: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build resolved GTK4 styling tokens from Omarchy's active theme."""
+    if theme_dir is None:
+        theme_dir = Path.home() / ".local" / "state" / "omarchy" / "current" / "theme"
+    if user_shell_toml is None:
+        user_shell_toml = Path.home() / ".config" / "omarchy" / "shell.toml"
+
+    colors_raw = ""
+    try:
+        colors_raw = (theme_dir / "colors.toml").read_text(encoding="utf-8")
+    except OSError:
+        pass
+    colors = parse_omarchy_colors_toml(colors_raw)
+
+    shell_vals: Dict[str, str] = {}
+    for p in (theme_dir / "shell.toml", user_shell_toml):
+        try:
+            shell_vals.update(parse_omarchy_shell_toml(p.read_text(encoding="utf-8")))
+        except OSError:
+            pass
+
+    is_light = colors["mode"] == "light"
+    bg = colors["background"]
+    dark_bg = colors["dark_background"]
+    darker_bg = colors["darker_background"]
+    lighter_bg = colors["lighter_background"]
+    sel = colors["selection"]
+    fg = colors["foreground"]
+    bright_fg = colors["bright_foreground"]
+    dark_fg = colors["dark_foreground"]
+    muted = colors["muted"]
+    accent = colors["accent"]
+    red = colors["red"]
+    green = colors["green"]
+
+    outer_border = _resolve_shell_color(
+        shell_vals.get("popups.border"), shell_vals, colors, accent
+    )
+    popup_alpha = 1.0
+    raw_alpha = shell_vals.get("popups.background-alpha")
+    if raw_alpha is not None:
+        try:
+            popup_alpha = max(0.0, min(1.0, float(raw_alpha)))
+        except ValueError:
+            popup_alpha = 1.0
+    rnd = max(0, int(rounding)) if rounding is not None else 0
+    fam = (font_family or "monospace").replace('"', "").replace("\\", "").strip() or "monospace"
+
+    if is_light:
+        tray_bg = _rgba(dark_bg, popup_alpha)
+        card_bg = _rgba(dark_bg, popup_alpha)
+        topbar_bg = _rgba(darker_bg, 0.50)
+        key_bg = bg
+        key_fn_bg = darker_bg
+        key_pressed_bg = sel
+        key_border = _rgba(fg, 0.14)
+        key_fn_border = _rgba(fg, 0.18)
+        key_shadow = _rgba(fg, 0.16)
+        clip_card_bg = bg
+    else:
+        tray_bg = _rgba(dark_bg, popup_alpha)
+        card_bg = _rgba(dark_bg, popup_alpha)
+        topbar_bg = _rgba(darker_bg, 0.55)
+        key_bg = lighter_bg
+        key_fn_bg = bg
+        key_pressed_bg = sel
+        key_border = _rgba(fg, 0.12)
+        key_fn_border = _rgba(fg, 0.16)
+        key_shadow = "rgba(0, 0, 0, 0.30)"
+        clip_card_bg = bg
+
+    outer_radius = rnd
+    key_radius = min(max(rnd, 6), 10)
+    mini_key_radius = min(max(rnd, 4), 8)
+    enter_radius = min(max(rnd + 4, 10), 18)
+    enter_fg = _contrast_fg(accent, darker_bg, "#ffffff")
+
+    return {
+        "mode": colors["mode"],
+        "is_light": is_light,
+        "font_family": fam,
+        "rounding": rnd,
+        "outer_radius": outer_radius,
+        "key_radius": key_radius,
+        "mini_key_radius": mini_key_radius,
+        "enter_radius": enter_radius,
+        "tray_bg": tray_bg,
+        "card_bg": card_bg,
+        "topbar_bg": topbar_bg,
+        "key_bg": key_bg,
+        "key_fn_bg": key_fn_bg,
+        "key_pressed_bg": key_pressed_bg,
+        "key_border": key_border,
+        "key_fn_border": key_fn_border,
+        "key_shadow": key_shadow,
+        "clip_card_bg": clip_card_bg,
+        "outer_border": outer_border,
+        "sep_color": _rgba(fg, 0.12),
+        "fg": fg,
+        "bright_fg": bright_fg,
+        "hint_fg": dark_fg if dark_fg else muted,
+        "accent": accent,
+        "enter_bg": accent,
+        "enter_fg": enter_fg,
+        "active_bg": _rgba(accent, 0.24),
+        "active_border": accent,
+        "active_fg": bright_fg,
+        "bar_hover_bg": _rgba(fg, 0.10),
+        "bar_active_bg": _rgba(accent, 0.22),
+        "caps_bg": _rgba(green, 0.26),
+        "caps_border": green,
+        "urgent_bg": _rgba(red, 0.22),
+        "urgent_border": red,
+        "urgent_fg": red,
+        "colors": colors,
+    }
+
+
+def build_theme_css(theme: Dict[str, Any]) -> bytes:
+    """Generate valid GTK4 CSS (no CSS variables, no gap, no backdrop-filter)."""
+    fam = str(theme["font_family"]).replace('"', "").replace("\\", "")
+    font_stack = f'"{fam}", "Maple Mono NF CN", monospace' if fam != "monospace" else '"Maple Mono NF CN", monospace'
+    css = f"""
+window#tb323fu-osk {{
+  background-color: {theme["tray_bg"]};
+  border-top: 2px solid {theme["outer_border"]};
+  color: {theme["fg"]};
+  font-family: {font_stack};
+}}
+
+#osk-root {{
+  padding: 4px 8px 8px 8px;
+}}
+
+#osk-topbar {{
+  min-height: 36px;
+  background-color: {theme["topbar_bg"]};
+  border-bottom: 1px solid {theme["sep_color"]};
+  border-radius: {theme["mini_key_radius"]}px;
+  padding: 2px 4px;
+}}
+
+#osk-drag-handle {{
+  background-color: {theme["bar_hover_bg"]};
+  color: {theme["fg"]};
+  border: 1px solid {theme["key_border"]};
+  border-radius: {theme["mini_key_radius"]}px;
+  min-width: 34px;
+  min-height: 28px;
+  padding: 0 6px;
+  font-size: 13px;
+}}
+
+button.osk-bar-btn,
+button.osk-tool {{
+  background-color: transparent;
+  background-image: none;
+  color: {theme["fg"]};
+  border: 1px solid transparent;
+  border-radius: {theme["key_radius"]}px;
+  box-shadow: none;
+  min-height: 30px;
+  min-width: 34px;
+  padding: 0 7px;
+  font-size: 14px;
+  font-weight: 600;
+}}
+
+button.osk-bar-btn:hover,
+button.osk-tool:hover {{
+  background-color: {theme["bar_hover_bg"]};
+}}
+
+button.osk-bar-btn.osk-active,
+button.osk-tool.osk-active {{
+  background-color: {theme["bar_active_bg"]};
+  border-color: {theme["active_border"]};
+  color: {theme["accent"]};
+}}
+
+button.osk-bar-btn:active,
+button.osk-tool:active {{
+  background-color: {theme["key_pressed_bg"]};
+}}
+
+button.osk-tool:disabled,
+button.osk-bar-btn:disabled {{
+  opacity: 0.35;
+}}
+
+#osk-preedit {{
+  color: {theme["accent"]};
+  font-size: 13px;
+  font-weight: 700;
+  padding: 0 6px;
+}}
+
+#osk-candidates button.osk-cand {{
+  background-color: transparent;
+  background-image: none;
+  color: {theme["fg"]};
+  border: 1px solid transparent;
+  border-radius: {theme["mini_key_radius"]}px;
+  box-shadow: none;
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: 15px;
+  font-weight: 500;
+}}
+
+#osk-candidates button.osk-cand.osk-cand-active {{
+  background-color: {theme["bar_active_bg"]};
+  border-color: {theme["active_border"]};
+  color: {theme["accent"]};
+  font-weight: 700;
+}}
+
+#osk-candidates button.osk-cand:active {{
+  background-color: {theme["key_pressed_bg"]};
+}}
+
+button.osk-key {{
+  background-color: {theme["key_bg"]};
+  background-image: none;
+  color: {theme["bright_fg"]};
+  border: 1px solid {theme["key_border"]};
+  border-radius: {theme["key_radius"]}px;
+  box-shadow: 0 1px 0 {theme["key_shadow"]};
+  padding: 0;
+  min-height: 48px;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 500;
+}}
+
+label.osk-key-main {{
+  font-size: 17px;
+  font-weight: 500;
+  color: {theme["bright_fg"]};
+}}
+
+label.osk-key-hint {{
+  font-size: 9px;
+  font-weight: 600;
+  color: {theme["hint_fg"]};
+  margin: 2px 4px 0 0;
+}}
+
+button.osk-key.osk-fn {{
+  background-color: {theme["key_fn_bg"]};
+  border-color: {theme["key_fn_border"]};
+  color: {theme["fg"]};
+  font-size: 13px;
+  font-weight: 600;
+}}
+
+button.osk-key.osk-fn label.osk-key-main {{
+  font-size: 13px;
+  font-weight: 600;
+  color: {theme["fg"]};
+}}
+
+button.osk-key.osk-space {{
+  background-color: {theme["key_bg"]};
+  color: {theme["hint_fg"]};
+  font-size: 12px;
+  font-weight: 600;
+}}
+
+button.osk-key.osk-im-zh {{
+  background-color: {theme["bar_active_bg"]};
+  border-color: {theme["active_border"]};
+  color: {theme["accent"]};
+}}
+
+button.osk-key.osk-enter {{
+  background-color: {theme["enter_bg"]};
+  border-color: {theme["enter_bg"]};
+  border-radius: {theme["enter_radius"]}px;
+  color: {theme["enter_fg"]};
+  font-size: 18px;
+  font-weight: 700;
+  box-shadow: 0 1px 0 {theme["key_shadow"]};
+}}
+
+button.osk-key.osk-active {{
+  background-color: {theme["active_bg"]};
+  border-color: {theme["active_border"]};
+  color: {theme["active_fg"]};
+}}
+
+button.osk-key.osk-caps {{
+  background-color: {theme["caps_bg"]};
+  border-color: {theme["caps_border"]};
+  color: {theme["bright_fg"]};
+}}
+
+button.osk-key:active,
+button.osk-key.osk-key-down {{
+  background-color: {theme["key_pressed_bg"]};
+  box-shadow: none;
+}}
+
+button.osk-key.osk-longpress-flash {{
+  background-color: {theme["accent"]};
+  border-color: {theme["accent"]};
+  color: {theme["enter_fg"]};
+}}
+
+button.osk-key.osk-longpress-flash label.osk-key-main,
+button.osk-key.osk-longpress-flash label.osk-key-hint {{
+  color: {theme["enter_fg"]};
+}}
+
+button.osk-key.osk-enter:active,
+button.osk-key.osk-enter.osk-key-down {{
+  opacity: 0.85;
+}}
+
+/* Clipboard panel */
+#osk-clip-header {{
+  min-height: 30px;
+  padding: 0 2px;
+}}
+
+#osk-clip-title {{
+  font-size: 13px;
+  font-weight: 700;
+  color: {theme["bright_fg"]};
+}}
+
+#osk-clip-count {{
+  font-size: 11px;
+  color: {theme["hint_fg"]};
+  padding: 0 4px;
+}}
+
+button.osk-clip-head-btn {{
+  background-color: {theme["key_fn_bg"]};
+  background-image: none;
+  color: {theme["fg"]};
+  border: 1px solid {theme["key_fn_border"]};
+  border-radius: {theme["mini_key_radius"]}px;
+  box-shadow: none;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+}}
+
+button.osk-clip-head-btn:active {{
+  background-color: {theme["key_pressed_bg"]};
+}}
+
+button.osk-clip-head-btn.osk-urgent {{
+  background-color: {theme["urgent_bg"]};
+  border-color: {theme["urgent_border"]};
+  color: {theme["urgent_fg"]};
+}}
+
+box.osk-clip-card {{
+  background-color: {theme["clip_card_bg"]};
+  border: 1px solid {theme["key_border"]};
+  border-radius: {theme["key_radius"]}px;
+  padding: 2px;
+}}
+
+box.osk-clip-card.osk-clip-pinned {{
+  border-left: 3px solid {theme["accent"]};
+}}
+
+box.osk-clip-card.osk-clip-pasted {{
+  background-color: {theme["active_bg"]};
+  border-color: {theme["accent"]};
+}}
+
+button.osk-clip-body {{
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 4px 6px;
+  color: {theme["bright_fg"]};
+}}
+
+button.osk-clip-body:active {{
+  background-color: {theme["key_pressed_bg"]};
+  border-radius: {theme["mini_key_radius"]}px;
+}}
+
+label.osk-clip-preview {{
+  font-size: 12px;
+  color: {theme["bright_fg"]};
+}}
+
+label.osk-clip-meta {{
+  font-size: 10px;
+  color: {theme["hint_fg"]};
+}}
+
+label.osk-clip-meta-pin {{
+  color: {theme["accent"]};
+  font-weight: 600;
+}}
+
+button.osk-clip-action {{
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: {theme["mini_key_radius"]}px;
+  box-shadow: none;
+  color: {theme["hint_fg"]};
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0;
+  font-size: 12px;
+}}
+
+button.osk-clip-action:hover {{
+  background-color: {theme["bar_hover_bg"]};
+  color: {theme["fg"]};
+}}
+
+button.osk-clip-action.osk-active {{
+  color: {theme["accent"]};
+}}
+
+button.osk-clip-action.osk-delete:active {{
+  background-color: {theme["urgent_bg"]};
+  color: {theme["urgent_fg"]};
+}}
+
+label.osk-clip-empty {{
+  font-size: 12px;
+  color: {theme["hint_fg"]};
+  padding: 24px 12px;
+}}
+
+/* Compact docked viewport */
+window#tb323fu-osk.osk-compact #osk-root {{
+  padding: 4px 6px 6px 6px;
+}}
+
+window#tb323fu-osk.osk-compact #osk-topbar {{
+  min-height: 32px;
+}}
+
+window#tb323fu-osk.osk-compact button.osk-bar-btn,
+window#tb323fu-osk.osk-compact button.osk-tool {{
+  min-height: 28px;
+  min-width: 30px;
+  padding: 0 6px;
+  font-size: 13px;
+}}
+
+window#tb323fu-osk.osk-compact button.osk-key {{
+  min-height: 42px;
+  font-size: 15px;
+}}
+
+window#tb323fu-osk.osk-compact label.osk-key-main {{
+  font-size: 15px;
+}}
+
+window#tb323fu-osk.osk-compact button.osk-key.osk-fn {{
+  font-size: 12px;
+}}
+
+window#tb323fu-osk.osk-compact button.osk-key.osk-fn label.osk-key-main {{
+  font-size: 12px;
+}}
+
+window#tb323fu-osk.osk-compact #osk-candidates button.osk-cand {{
+  min-height: 26px;
+  font-size: 13px;
+}}
+
+/* Floating mode */
+window#tb323fu-osk.osk-floating {{
+  background-color: transparent;
+  border: none;
+}}
+
+window#tb323fu-osk.osk-floating #osk-root {{
+  background-color: {theme["card_bg"]};
+  border: 2px solid {theme["outer_border"]};
+  border-radius: {theme["outer_radius"]}px;
+  padding: 5px 6px 6px 6px;
+}}
+
+window#tb323fu-osk.osk-floating button.osk-bar-btn,
+window#tb323fu-osk.osk-floating button.osk-tool {{
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 5px;
+  font-size: 12px;
+}}
+
+window#tb323fu-osk.osk-mini #osk-root {{
+  padding: 4px 5px 5px 5px;
+}}
+
+window#tb323fu-osk.osk-mini #osk-topbar {{
+  min-height: 28px;
+}}
+
+window#tb323fu-osk.osk-mini #osk-drag-handle {{
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0 4px;
+  font-size: 12px;
+}}
+
+window#tb323fu-osk.osk-mini button.osk-bar-btn,
+window#tb323fu-osk.osk-mini button.osk-tool {{
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  font-size: 11px;
+}}
+
+window#tb323fu-osk.osk-mini button.osk-key {{
+  min-height: 33px;
+  font-size: 13px;
+  border-radius: {theme["mini_key_radius"]}px;
+}}
+
+window#tb323fu-osk.osk-mini label.osk-key-main {{
+  font-size: 13px;
+}}
+
+window#tb323fu-osk.osk-mini label.osk-key-hint {{
+  font-size: 8px;
+  margin: 1px 2px 0 0;
+}}
+
+window#tb323fu-osk.osk-mini button.osk-key.osk-fn {{
+  font-size: 11px;
+}}
+
+window#tb323fu-osk.osk-mini button.osk-key.osk-enter {{
+  border-radius: {theme["key_radius"]}px;
+  font-size: 15px;
+}}
+
+window#tb323fu-osk.osk-mini #osk-candidates button.osk-cand {{
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}}
+"""
+    return css.encode("utf-8")
+
+
+DEFAULT_THEME: Dict[str, Any] = resolve_omarchy_theme(theme_dir=Path("/nonexistent"), user_shell_toml=Path("/nonexistent"))
+CSS: bytes = build_theme_css(DEFAULT_THEME)
+
+
+# ---------------------------------------------------------------------------
+# Clipboard Store Helpers (Omarchy History + Persistent Pins)
+# ---------------------------------------------------------------------------
+
+def default_omarchy_clipboard_path() -> Path:
+    env_p = os.environ.get("TB323FU_OMARCHY_CLIPBOARD_HISTORY")
+    if env_p:
+        return Path(env_p)
+    return Path.home() / ".local" / "state" / "omarchy" / "clipboard-history.json"
+
+
+def default_clipboard_store_path() -> Path:
+    env_p = os.environ.get("TB323FU_OSK_CLIPBOARD_STORE")
+    if env_p:
+        return Path(env_p)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "tb323fu" / "clipboard-pins.json"
+
+
+def normalize_clipboard_entry(raw: Any) -> Optional[Dict[str, Any]]:
+    """Normalize an Omarchy clipboard history entry (text or image)."""
+    if isinstance(raw, str):
+        return {"type": "text", "text": raw} if raw.strip() else None
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or raw.get("kind") or "")
+    if kind == "text":
+        text = raw.get("text")
+        if isinstance(text, str) and text.strip():
+            return {"type": "text", "text": text}
+        return None
+    if kind == "image":
+        path = raw.get("path")
+        if isinstance(path, str) and path.strip():
+            entry: Dict[str, Any] = {
+                "type": "image",
+                "path": path.strip(),
+                "mime": str(raw.get("mime") or "image/png"),
+            }
+            if raw.get("capturedAt") is not None:
+                entry["capturedAt"] = str(raw["capturedAt"])
+            return entry
+        return None
+    return None
+
+
+def clipboard_entry_key(entry: Dict[str, Any]) -> str:
+    if entry.get("type") == "image":
+        return f"image:{entry.get('path', '')}"
+    return f"text:{entry.get('text', '')}"
+
+
+def load_omarchy_clipboard_history(path: Path) -> List[Dict[str, Any]]:
+    """Load and deduplicate Omarchy's clipboard history JSON list safely."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in raw:
+        norm = normalize_clipboard_entry(item)
+        if norm is None:
+            continue
+        key = clipboard_entry_key(norm)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(norm)
+    return out
+
+
+def load_clipboard_store(path: Path) -> Dict[str, Any]:
+    """Load persistent pinned items and hidden/deleted history keys."""
+    store: Dict[str, Any] = {"pins": [], "hidden": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return store
+    if not isinstance(raw, dict):
+        return store
+    pins: List[Dict[str, Any]] = []
+    seen_pins = set()
+    if isinstance(raw.get("pins"), list):
+        for item in raw["pins"]:
+            norm = normalize_clipboard_entry(item)
+            if norm is None:
+                continue
+            key = clipboard_entry_key(norm)
+            if key in seen_pins:
+                continue
+            seen_pins.add(key)
+            pins.append(norm)
+    hidden: List[str] = []
+    seen_hidden = set()
+    if isinstance(raw.get("hidden"), list):
+        for k in raw["hidden"]:
+            if isinstance(k, str) and k and k not in seen_hidden:
+                seen_hidden.add(k)
+                hidden.append(k)
+    store["pins"] = pins[:MAX_CLIPBOARD_PINS]
+    store["hidden"] = hidden[:MAX_CLIPBOARD_HIDDEN]
+    return store
+
+
+def save_clipboard_store(path: Path, store: Dict[str, Any]) -> None:
+    """Persist clipboard pins & hidden keys atomically with 0600 mode."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(str(tmp), 0o600)
+        tmp.replace(path)
+    except OSError as exc:
+        print(f"tb323fu-fcitx5-osk: failed saving clipboard store: {exc}", file=sys.stderr)
+
+
+def merge_clipboard_entries(
+    history: List[Dict[str, Any]],
+    store: Dict[str, Any],
+    limit: int = MAX_CLIPBOARD_ITEMS,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Merge pinned entries + Omarchy history while honoring hidden keys.
+
+    Auto-unhides ``history[0]`` if it was freshly re-copied after being dismissed.
+    Returns ``(merged_items, store_changed)``.
+    """
+    hidden: List[str] = list(store.get("hidden") or [])
+    store_changed = False
+    if history:
+        newest_key = clipboard_entry_key(history[0])
+        if newest_key in hidden:
+            hidden = [k for k in hidden if k != newest_key]
+            store["hidden"] = hidden
+            store_changed = True
+
+    hidden_set = set(hidden)
+    pinned_keys = set()
+    merged: List[Dict[str, Any]] = []
+
+    for raw_pin in store.get("pins") or []:
+        norm = normalize_clipboard_entry(raw_pin)
+        if norm is None:
+            continue
+        key = clipboard_entry_key(norm)
+        if key in pinned_keys:
+            continue
+        pinned_keys.add(key)
+        merged.append({"entry": norm, "key": key, "pinned": True})
+        if len(merged) >= limit:
+            return (merged, store_changed)
+
+    for raw_item in history:
+        norm = normalize_clipboard_entry(raw_item)
+        if norm is None:
+            continue
+        key = clipboard_entry_key(norm)
+        if key in pinned_keys or key in hidden_set:
+            continue
+        merged.append({"entry": norm, "key": key, "pinned": False})
+        if len(merged) >= limit:
+            break
+    return (merged, store_changed)
+
+
+def toggle_clipboard_pin(store: Dict[str, Any], entry: Dict[str, Any]) -> bool:
+    """Toggle pin status for ``entry``. Returns True if now pinned, False if unpinned."""
+    norm = normalize_clipboard_entry(entry)
+    if norm is None:
+        return False
+    key = clipboard_entry_key(norm)
+    pins: List[Dict[str, Any]] = list(store.get("pins") or [])
+    for idx, item in enumerate(pins):
+        if clipboard_entry_key(item) == key:
+            pins.pop(idx)
+            store["pins"] = pins
+            return False
+    pins.insert(0, norm)
+    store["pins"] = pins[:MAX_CLIPBOARD_PINS]
+    hidden = [k for k in (store.get("hidden") or []) if k != key]
+    store["hidden"] = hidden
+    return True
+
+
+def delete_clipboard_entry(store: Dict[str, Any], entry: Dict[str, Any], pinned: bool) -> None:
+    """Remove a pinned entry or hide a history entry from the OSK clipboard panel."""
+    norm = normalize_clipboard_entry(entry)
+    if norm is None:
+        return
+    key = clipboard_entry_key(norm)
+    if pinned:
+        store["pins"] = [p for p in (store.get("pins") or []) if clipboard_entry_key(p) != key]
+        return
+    hidden: List[str] = [k for k in (store.get("hidden") or []) if k != key]
+    hidden.insert(0, key)
+    store["hidden"] = hidden[:MAX_CLIPBOARD_HIDDEN]
+
+
+def _decode_file_uri(uri: str) -> str:
+    s = uri.strip()
+    if not s.startswith("file://"):
+        return ""
+    path = s[7:]
+    if path.startswith("localhost/"):
+        path = path[9:]
+    if not path.startswith("/"):
+        return ""
+    try:
+        return unquote(path)
+    except Exception:
+        return path
+
+
+def format_clipboard_preview(entry: Dict[str, Any], max_chars: int = 120) -> Tuple[str, str]:
+    """Return ``(preview_text, meta_badge)`` for a clipboard entry."""
+    if entry.get("type") == "image":
+        captured = str(entry.get("capturedAt") or "").strip()
+        mime = str(entry.get("mime") or "image/png")
+        fmt = mime.split("/")[-1].upper() if "/" in mime else mime.upper()
+        title = f"图片 · {captured}" if captured else "图片"
+        return (title, fmt)
+
+    raw_text = str(entry.get("text") or "")
+    lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    file_paths = [_decode_file_uri(ln) for ln in lines]
+    if lines and all(file_paths):
+        if len(file_paths) == 1:
+            return (Path(file_paths[0]).name or file_paths[0], "文件")
+        return (f"{len(file_paths)} 个文件", "文件")
+
+    collapsed = re.sub(r"\s+", " ", raw_text).strip()
+    if len(collapsed) > max_chars:
+        preview = collapsed[: max(1, max_chars - 1)] + "…"
+    else:
+        preview = collapsed
+    return (preview, f"{len(raw_text)} 字")
+
+
+# ---------------------------------------------------------------------------
+# Geometry, State & Key Helpers
+# ---------------------------------------------------------------------------
+
 def is_compact_viewport(width: int, height: int) -> bool:
     """Use shorter keys when logical viewport height is tight (e.g. high UI scale)."""
     return 0 < height <= 660
@@ -285,6 +1329,8 @@ def load_osk_state(path: Path) -> Dict[str, Any]:
                 state["float_x"] = raw["float_x"]
             if isinstance(raw.get("float_y"), int):
                 state["float_y"] = raw["float_y"]
+            if isinstance(raw.get("number_row"), bool):
+                state["number_row"] = raw["number_row"]
             raw_orients = raw.get("orientations")
             if isinstance(raw_orients, dict):
                 cleaned: Dict[str, Dict[str, Any]] = {}
@@ -551,188 +1597,163 @@ def _ensure_layer_shell_preloaded() -> None:
     os.execve(sys.executable, [sys.executable] + sys.argv, env)
 
 
-CSS = b"""
-window#tb323fu-osk {
-  background-color: rgba(18, 22, 22, 0.95);
-  border-top: 1px solid rgba(255, 255, 255, 0.14);
-}
+def _query_font_family() -> str:
+    if shutil.which("fc-match"):
+        try:
+            res = subprocess.run(
+                ["fc-match", "-f", "%{family[0]}", "monospace"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            fam = res.stdout.strip()
+            if res.returncode == 0 and fam:
+                return fam
+        except Exception:
+            pass
+    return "monospace"
 
-#osk-root {
-  padding: 6px 8px 8px 8px;
-}
 
-#osk-topbar {
-  min-height: 40px;
-}
+def _query_hypr_rounding() -> int:
+    if shutil.which("hyprctl"):
+        try:
+            res = subprocess.run(
+                ["hyprctl", "-j", "getoption", "decoration:rounding"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                if isinstance(data, dict) and "int" in data:
+                    return max(0, int(data["int"]))
+        except Exception:
+            pass
+    return 0
 
-#osk-preedit {
-  color: #8be9fd;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 0 6px;
-}
 
-#osk-candidates button.osk-cand {
-  background-color: rgba(255, 255, 255, 0.06);
-  background-image: none;
-  color: #f1f5f9;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 7px;
-  min-height: 32px;
-  padding: 0 11px;
-  font-size: 15px;
-  font-weight: 500;
-}
+def _active_window_is_terminal() -> bool:
+    if not shutil.which("hyprctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["hyprctl", "-j", "activewindow"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return False
+        data = json.loads(res.stdout)
+        tags = data.get("tags") if isinstance(data, dict) else None
+        if isinstance(tags, list):
+            return any(str(t).rstrip("*") == "terminal" for t in tags)
+    except Exception:
+        pass
+    return False
 
-#osk-candidates button.osk-cand.osk-cand-active {
-  background-color: rgba(56, 189, 248, 0.28);
-  border-color: rgba(56, 189, 248, 0.65);
-  color: #ffffff;
-}
 
-button.osk-tool,
-button.osk-key {
-  background-color: rgba(40, 47, 49, 0.94);
-  background-image: none;
-  color: #f2f5f5;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 8px;
-  box-shadow: none;
-  padding: 0;
-  font-size: 16px;
-  font-weight: 500;
-}
+def _run_universal_paste_async() -> None:
+    def _worker() -> None:
+        ok = False
+        if shutil.which("hyprctl"):
+            try:
+                res = subprocess.run(
+                    ["hyprctl", "dispatch", "o.universal_paste"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                ok = res.returncode == 0
+            except Exception:
+                ok = False
+        if not ok and shutil.which("wtype"):
+            try:
+                subprocess.run(
+                    ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except Exception:
+                pass
 
-button.osk-tool {
-  background-color: rgba(31, 37, 39, 0.96);
-  min-height: 34px;
-  min-width: 38px;
-  padding: 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
+    threading.Thread(target=_worker, daemon=True).start()
 
-button.osk-key {
-  min-height: 46px;
-  min-width: 0;
-}
 
-button.osk-key.osk-fn {
-  background-color: rgba(29, 35, 37, 0.96);
-  font-size: 14px;
-  font-weight: 600;
-}
+def _paste_clipboard_entry_async(entry: Dict[str, Any]) -> None:
+    def _worker() -> None:
+        if not shutil.which("wl-copy"):
+            return
+        is_image = entry.get("type") == "image"
+        try:
+            if is_image:
+                img_path = Path(str(entry.get("path") or ""))
+                if not img_path.is_file():
+                    return
+                mime = str(entry.get("mime") or "image/png")
+                with img_path.open("rb") as fh:
+                    proc = subprocess.Popen(
+                        ["wl-copy", "--type", mime],
+                        stdin=fh,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    proc.wait(timeout=2.0)
+            else:
+                text = str(entry.get("text") or "")
+                proc = subprocess.Popen(
+                    ["wl-copy", "--type", "text/plain"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+                proc.wait(timeout=2.0)
+        except Exception:
+            return
 
-button.osk-key.osk-enter {
-  background-color: rgba(45, 136, 198, 0.88);
-  border-color: rgba(125, 211, 252, 0.45);
-  color: #ffffff;
-  font-weight: 700;
-}
+        time.sleep(0.08)
+        ok = False
+        if shutil.which("hyprctl"):
+            try:
+                res = subprocess.run(
+                    ["hyprctl", "dispatch", "o.universal_paste"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                ok = res.returncode == 0
+            except Exception:
+                ok = False
+        if not ok and shutil.which("wtype"):
+            fallback = (
+                ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"]
+                if is_image
+                else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+            )
+            try:
+                subprocess.run(
+                    fallback,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except Exception:
+                pass
 
-button.osk-key.osk-active,
-button.osk-tool.osk-active {
-  background-color: rgba(56, 189, 248, 0.34);
-  border-color: rgba(56, 189, 248, 0.80);
-  color: #ffffff;
-}
-
-button.osk-key.osk-caps {
-  background-color: rgba(34, 197, 94, 0.32);
-  border-color: rgba(74, 222, 128, 0.80);
-  color: #ffffff;
-}
-
-button.osk-key:active,
-button.osk-tool:active,
-#osk-candidates button.osk-cand:active {
-  background-color: rgba(125, 211, 252, 0.38);
-}
-
-button.osk-tool:disabled {
-  opacity: 0.35;
-}
-
-window#tb323fu-osk.osk-compact #osk-root {
-  padding: 4px 6px 6px 6px;
-}
-
-window#tb323fu-osk.osk-compact #osk-topbar {
-  min-height: 32px;
-}
-
-window#tb323fu-osk.osk-compact button.osk-tool {
-  min-height: 28px;
-  font-size: 12px;
-}
-
-window#tb323fu-osk.osk-compact button.osk-key {
-  min-height: 34px;
-  font-size: 14px;
-}
-
-window#tb323fu-osk.osk-compact #osk-candidates button.osk-cand {
-  min-height: 26px;
-  font-size: 13px;
-}
-
-window#tb323fu-osk.osk-floating {
-  background-color: transparent;
-  border: none;
-}
-
-window#tb323fu-osk.osk-floating #osk-root {
-  background-color: rgba(18, 22, 22, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 14px;
-  padding: 5px 6px 6px 6px;
-}
-
-#osk-drag-handle {
-  background-color: rgba(255, 255, 255, 0.08);
-  color: rgba(241, 245, 249, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 6px;
-  min-width: 44px;
-  min-height: 28px;
-  padding: 0 6px;
-  font-size: 13px;
-}
-
-window#tb323fu-osk.osk-floating button.osk-tool {
-  min-width: 26px;
-  min-height: 26px;
-  padding: 0 5px;
-  font-size: 12px;
-}
-
-window#tb323fu-osk.osk-mini #osk-root {
-  padding: 4px 5px 5px 5px;
-}
-
-window#tb323fu-osk.osk-mini #osk-topbar {
-  min-height: 28px;
-}
-
-window#tb323fu-osk.osk-mini button.osk-tool {
-  min-width: 24px;
-  min-height: 24px;
-  padding: 0 4px;
-  font-size: 11px;
-}
-
-window#tb323fu-osk.osk-mini button.osk-key {
-  min-height: 30px;
-  font-size: 13px;
-  border-radius: 6px;
-}
-
-window#tb323fu-osk.osk-mini #osk-candidates button.osk-cand {
-  min-height: 24px;
-  padding: 0 8px;
-  font-size: 12px;
-}
-"""
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def run_app() -> int:
@@ -741,7 +1762,7 @@ def run_app() -> int:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk4LayerShell", "1.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell
+    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
 
     class Fcitx5OskApp(Gtk.Application):
         def __init__(self) -> None:
@@ -757,10 +1778,18 @@ def run_app() -> int:
             self.ctrl_node_info = Gio.DBusNodeInfo.new_for_xml(OSK_CTRL_XML)
             self.ctrl_reg_id: int = 0
 
+            self._css_provider: Optional[Gtk.CssProvider] = None
+            self._theme_gen_path = Path.home() / ".local" / "state" / "omarchy" / "current" / "theme.generation"
+            self._last_theme_gen: str = ""
+            self._theme_reload_id: int = 0
+            self._clip_reload_id: int = 0
+            self._monitors: List[Any] = []
+
             self._config_path = default_config_path()
             saved = load_osk_state(self._config_path)
             self._state_doc: Dict[str, Any] = saved
             self._mode: str = saved["mode"]
+            self._number_row: bool = bool(saved.get("number_row", False))
             self._active_bucket: str = "landscape"
             self._reserved_top: int = 26
             self._float_w: int = saved["float_w"]
@@ -782,14 +1811,27 @@ def run_app() -> int:
             self._ctrl = False
             self._alt = False
             self._current_im = ""
+            self._is_zh = False
             self._page = "abc"
+            self._preedit_text = ""
+            self._has_candidates = False
 
             self._repeat_delay_id = 0
             self._repeat_tick_id = 0
+            self._lp_timer_id = 0
+            self._lp_fired = False
+            self._lp_btn: Optional[Gtk.Button] = None
+
+            self._clip_history_path = default_omarchy_clipboard_path()
+            self._clip_store_path = default_clipboard_store_path()
+            self._clip_store: Dict[str, Any] = load_clipboard_store(self._clip_store_path)
+            self._clip_clear_armed = False
+            self._clip_clear_timer_id = 0
 
             self.root_box: Optional[Gtk.Box] = None
             self.float_stage: Optional[Gtk.Fixed] = None
             self.stack: Optional[Gtk.Stack] = None
+            self.topbar_stack: Optional[Gtk.Stack] = None
             self.drag_handle: Optional[Gtk.Label] = None
             self.preedit_label: Optional[Gtk.Label] = None
             self.cand_box: Optional[Gtk.Box] = None
@@ -798,27 +1840,123 @@ def run_app() -> int:
             self.shrink_btn: Optional[Gtk.Button] = None
             self.grow_btn: Optional[Gtk.Button] = None
             self.mode_btn: Optional[Gtk.Button] = None
-            self.im_btn: Optional[Gtk.Button] = None
-            self.im_bottom_btn: Optional[Gtk.Button] = None
+            self.clip_btn: Optional[Gtk.Button] = None
+            self.numrow_btn: Optional[Gtk.Button] = None
+            self.num_row_box: Optional[Gtk.Box] = None
             self.fn_btn: Optional[Gtk.Button] = None
+            self.clip_scroll: Optional[Gtk.ScrolledWindow] = None
+            self.clip_flowbox: Optional[Gtk.FlowBox] = None
+            self.clip_empty_label: Optional[Gtk.Label] = None
+            self.clip_count_label: Optional[Gtk.Label] = None
+            self.clip_clear_btn: Optional[Gtk.Button] = None
+
             self.shift_btns: List[Gtk.Button] = []
             self.ctrl_btns: List[Gtk.Button] = []
             self.alt_btns: List[Gtk.Button] = []
-            self.letter_btns: List[Tuple[Gtk.Button, str]] = []
+            self.letter_labels: List[Tuple[Gtk.Label, str]] = []
+            self.row1_digit_hints: List[Gtk.Label] = []
+            self.im_bottom_btns: List[Gtk.Button] = []
+            self.space_btns: List[Gtk.Button] = []
+            self.comma_labels: List[Tuple[Gtk.Label, str, str]] = []
+            self.dot_labels: List[Tuple[Gtk.Label, str, str]] = []
 
         def do_startup(self) -> None:
             Gtk.Application.do_startup(self)
             provider = Gtk.CssProvider()
-            provider.load_from_data(CSS)
+            self._css_provider = provider
             display = Gdk.Display.get_default()
             if display is not None:
                 Gtk.StyleContext.add_provider_for_display(
                     display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
                 )
+            self._reload_theme(force=True)
+            self._setup_file_monitors()
             self.hold()
             self._setup_dbus()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+
+        # --- Live Theme & Clipboard Monitoring ---
+
+        def _read_theme_gen(self) -> str:
+            try:
+                return self._theme_gen_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return ""
+
+        def _reload_theme(self, force: bool = False) -> bool:
+            self._theme_reload_id = 0
+            if self._css_provider is None:
+                return GLib.SOURCE_REMOVE
+            gen = self._read_theme_gen()
+            if not force and gen and gen == self._last_theme_gen:
+                return GLib.SOURCE_REMOVE
+            self._last_theme_gen = gen
+            font_family = _query_font_family()
+            rounding = _query_hypr_rounding()
+            theme = resolve_omarchy_theme(rounding=rounding, font_family=font_family)
+            try:
+                self._css_provider.load_from_data(build_theme_css(theme))
+            except Exception as exc:
+                print(f"tb323fu-fcitx5-osk: failed loading theme CSS: {exc}", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
+
+        def _schedule_theme_reload(self) -> None:
+            if self._theme_reload_id:
+                GLib.source_remove(self._theme_reload_id)
+            self._theme_reload_id = GLib.timeout_add(150, self._reload_theme, True)
+
+        def _schedule_clip_reload(self) -> None:
+            if self._clip_reload_id:
+                GLib.source_remove(self._clip_reload_id)
+            self._clip_reload_id = GLib.timeout_add(150, self._reload_clipboard_timer)
+
+        def _reload_clipboard_timer(self) -> bool:
+            self._clip_reload_id = 0
+            if self._page == "clip":
+                self._reload_clipboard_ui()
+            return GLib.SOURCE_REMOVE
+
+        def _setup_file_monitors(self) -> None:
+            watch_dirs = [
+                (Path.home() / ".local" / "state" / "omarchy" / "current", self._on_theme_dir_changed),
+                (Path.home() / ".local" / "state" / "omarchy", self._on_omarchy_state_changed),
+            ]
+            for dpath, cb in watch_dirs:
+                try:
+                    dpath.mkdir(parents=True, exist_ok=True)
+                    mon = Gio.File.new_for_path(str(dpath)).monitor_directory(
+                        Gio.FileMonitorFlags.NONE, None
+                    )
+                    mon.connect("changed", cb)
+                    self._monitors.append(mon)
+                except Exception:
+                    pass
+
+            for fpath in (
+                Path.home() / ".config" / "omarchy" / "shell.toml",
+                Path.home() / ".config" / "fontconfig" / "fonts.conf",
+            ):
+                try:
+                    mon = Gio.File.new_for_path(str(fpath)).monitor_file(
+                        Gio.FileMonitorFlags.NONE, None
+                    )
+                    mon.connect("changed", lambda *_a: self._schedule_theme_reload())
+                    self._monitors.append(mon)
+                except Exception:
+                    pass
+
+        def _on_theme_dir_changed(self, _mon, f, _other, _event) -> None:
+            name = f.get_basename() if f is not None else ""
+            if name in ("theme.generation", "theme.name", "theme"):
+                self._schedule_theme_reload()
+
+        def _on_omarchy_state_changed(self, _mon, f, _other, _event) -> None:
+            name = f.get_basename() if f is not None else ""
+            if name == self._clip_history_path.name:
+                self._schedule_clip_reload()
+
+        # --- Runtime Geometry Rect File ---
 
         def _osk_rect_path(self) -> Path:
             rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
@@ -862,12 +2000,17 @@ def run_app() -> int:
                 self._build_window()
                 self._refresh_current_im()
 
+        # --- Window & Layout Construction ---
+
+        def _disable_focus(self, widget: Gtk.Widget) -> None:
+            widget.set_focusable(False)
+            widget.set_can_focus(False)
+
         def _build_window(self) -> None:
             win = Gtk.ApplicationWindow(application=self)
             win.set_name("tb323fu-osk")
             win.set_decorated(False)
-            win.set_focusable(False)
-            win.set_can_focus(False)
+            self._disable_focus(win)
             win.set_default_size(-1, -1)
 
             if Gtk4LayerShell.is_supported():
@@ -885,25 +2028,29 @@ def run_app() -> int:
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             root.set_name("osk-root")
             root.set_hexpand(True)
+            self._disable_focus(root)
             root.append(self._build_topbar())
 
             stack = Gtk.Stack()
             stack.set_transition_type(Gtk.StackTransitionType.NONE)
             stack.set_hexpand(True)
-            stack.set_vhomogeneous(True)
+            stack.set_vhomogeneous(False)
+            self._disable_focus(stack)
             stack.add_named(self._build_abc_page(), "abc")
             stack.add_named(self._build_sym_page(), "sym")
+            stack.add_named(self._build_sym2_page(), "sym2")
             stack.add_named(self._build_fn_page(), "fn")
+            stack.add_named(self._build_fn2_page(), "fn2")
+            stack.add_named(self._build_clip_page(), "clip")
             stack.set_visible_child_name("abc")
             self.stack = stack
             root.append(stack)
             self.root_box = root
 
-            # Stationary full-screen transparent stage for floating mode so dragging
-            # moves root_box inside Gtk.Fixed instead of shifting the layer surface itself.
             stage = Gtk.Fixed()
             stage.set_hexpand(True)
             stage.set_vexpand(True)
+            self._disable_focus(stage)
             drag = Gtk.GestureDrag()
             drag.set_button(1)
             drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -919,7 +2066,6 @@ def run_app() -> int:
             win.connect("realize", lambda _w: self._on_win_realize())
             self.win = win
 
-            # Initialize active orientation bucket from live monitor geometry.
             mon_w, mon_h, reserved_top = self._get_monitor_geometry()
             self._reserved_top = reserved_top
             self._active_bucket = orientation_bucket(mon_w, mon_h)
@@ -934,6 +2080,8 @@ def run_app() -> int:
                 mons.connect("items-changed", lambda *_a: self._rebind_monitor_listeners())
                 self._rebind_monitor_listeners()
             self._sync_monitor_geometry()
+            self._update_im_labels("")
+            self._sync_topbar_mode()
 
         def _rebind_monitor_listeners(self) -> None:
             for mon, hid in self._mon_handler_ids:
@@ -1007,17 +2155,17 @@ def run_app() -> int:
 
         def _measure_card_size(self, target_w: int) -> Tuple[int, int]:
             if self.root_box is None:
-                return (target_w, 230)
-            alloc_w = self.root_box.get_width()
-            alloc_h = self.root_box.get_height()
-            if alloc_w > 0 and alloc_h > 0 and abs(alloc_w - target_w) <= 8:
-                return (alloc_w, alloc_h)
+                return (target_w, 250)
             try:
                 _min_h, nat_h, _mb, _nb = self.root_box.measure(Gtk.Orientation.VERTICAL, target_w)
                 if nat_h > 0:
                     return (target_w, int(nat_h))
             except Exception:
                 pass
+            alloc_w = self.root_box.get_width()
+            alloc_h = self.root_box.get_height()
+            if alloc_w > 0 and alloc_h > 0 and abs(alloc_w - target_w) <= 8:
+                return (alloc_w, alloc_h)
             return (target_w, 200 if target_w <= 460 else 250)
 
         def _set_input_region_full(self) -> None:
@@ -1081,6 +2229,22 @@ def run_app() -> int:
             )
             save_osk_state(self._config_path, self._state_doc)
 
+        def _sync_clip_dimensions(self, floating: bool, density: str, compact_docked: bool) -> None:
+            if self.clip_scroll is not None:
+                if floating and density == "osk-mini":
+                    h = 116
+                elif (floating and density == "osk-compact") or compact_docked:
+                    h = 148
+                else:
+                    h = 172
+                self.clip_scroll.set_max_content_height(-1)
+                self.clip_scroll.set_min_content_height(h)
+                self.clip_scroll.set_max_content_height(h)
+            if self.clip_flowbox is not None:
+                cols = 1 if (floating and density in ("osk-mini", "osk-compact")) else 2
+                self.clip_flowbox.set_max_children_per_line(cols)
+                self.clip_flowbox.set_min_children_per_line(1)
+
         def _sync_monitor_geometry(self) -> None:
             self._apply_layout(remap_if_visible=False)
 
@@ -1098,6 +2262,8 @@ def run_app() -> int:
                 self._float_y = by
             top_safe = reserved_top + 4
             floating = self._mode == "floating"
+            density = ""
+            compact_docked = False
 
             if floating:
                 w, _tmp_x, _tmp_y = clamp_float_geometry(
@@ -1110,6 +2276,7 @@ def run_app() -> int:
                 density = floating_size_class(w)
                 if density:
                     self.win.add_css_class(density)
+                self._sync_clip_dimensions(True, density, False)
                 _card_w, card_h = self._measure_card_size(w)
                 w, x, y = clamp_float_geometry(
                     mon_w,
@@ -1183,11 +2350,15 @@ def run_app() -> int:
                     self.win.set_default_size(mon_w, -1)
                 self.win.remove_css_class("osk-floating")
                 self.win.remove_css_class("osk-mini")
-                if is_compact_viewport(mon_w, mon_h):
+                compact_docked = is_compact_viewport(mon_w, mon_h)
+                if compact_docked:
                     self.win.add_css_class("osk-compact")
                 else:
                     self.win.remove_css_class("osk-compact")
+                self._sync_clip_dimensions(False, "", compact_docked)
                 self._set_input_region_full()
+                if self._visible:
+                    GLib.idle_add(self._publish_docked_rect)
 
             if self.drag_handle is not None:
                 self.drag_handle.set_visible(floating)
@@ -1195,10 +2366,10 @@ def run_app() -> int:
                 self.shrink_btn.set_visible(floating)
             if self.grow_btn is not None:
                 self.grow_btn.set_visible(floating)
-            if self.im_btn is not None:
-                self.im_btn.set_visible(not floating)
             if self.mode_btn is not None:
-                self.mode_btn.set_label("底" if floating else "浮")
+                self.mode_btn.set_label("󰁅" if floating else "󰖲")
+                self.mode_btn.set_tooltip_text("停靠底部" if floating else "悬浮小键盘")
+            self._update_space_labels()
 
             if remap_if_visible and self._visible:
                 self.win.set_visible(False)
@@ -1210,6 +2381,27 @@ def run_app() -> int:
             self._mode = "docked" if self._mode == "floating" else "floating"
             self._apply_layout(remap_if_visible=True)
             self._persist_state()
+
+        def _toggle_number_row(self) -> None:
+            self._number_row = not self._number_row
+            self._state_doc["number_row"] = self._number_row
+            self._apply_number_row_state()
+            self._persist_state()
+            if self._mode == "floating":
+                GLib.idle_add(self._refresh_floating_input_region)
+            elif self._visible:
+                GLib.idle_add(self._publish_docked_rect)
+
+        def _apply_number_row_state(self) -> None:
+            if self.num_row_box is not None:
+                self.num_row_box.set_visible(self._number_row)
+            for lbl in self.row1_digit_hints:
+                lbl.set_visible(not self._number_row)
+            if self.numrow_btn is not None:
+                if self._number_row:
+                    self.numrow_btn.add_css_class("osk-active")
+                else:
+                    self.numrow_btn.remove_css_class("osk-active")
 
         def _resize_float(self, delta: int) -> None:
             if self._mode != "floating":
@@ -1244,7 +2436,7 @@ def run_app() -> int:
                 pass
             fx = self._float_x or 0
             fy = self._float_y or 0
-            return fx <= sx <= fx + 60 and fy <= sy <= fy + 40
+            return fx <= sx <= fx + 52 and fy <= sy <= fy + 38
 
         def _on_stage_drag_begin(self, gesture, start_x: float, start_y: float) -> None:
             if self._mode != "floating" or not self._hit_drag_handle(start_x, start_y):
@@ -1271,7 +2463,6 @@ def run_app() -> int:
             self._drag_origin_x = x
             self._drag_origin_y = y
             self._drag_bounds = (mon_w, mon_h, top_safe, w, card_h)
-            # Capture full overlay input while dragging so fast finger swings stay tracked.
             self._set_input_region_full()
 
         def _on_stage_drag_update(self, _gesture, off_x: float, off_y: float) -> None:
@@ -1301,6 +2492,8 @@ def run_app() -> int:
             GLib.idle_add(self._refresh_floating_input_region)
             self._persist_state()
 
+        # --- Widget Builders ---
+
         def _make_button(
             self,
             label: str,
@@ -1308,18 +2501,21 @@ def run_app() -> int:
             weight: float = 1.0,
             on_click=None,
             repeat_token: Optional[str] = None,
+            tooltip: Optional[str] = None,
         ) -> Gtk.Button:
             btn = Gtk.Button(label=label)
-            btn.set_focusable(False)
-            btn.set_can_focus(False)
+            self._disable_focus(btn)
             btn.set_focus_on_click(False)
             btn.set_hexpand(True)
             btn.set_size_request(max(18, int(round(weight * 20))), -1)
             for cls in css_classes:
                 btn.add_css_class(cls)
+            if tooltip:
+                btn.set_tooltip_text(tooltip)
             if repeat_token is not None:
                 gesture = Gtk.GestureClick()
                 gesture.set_button(1)
+                gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                 gesture.connect("pressed", self._on_repeat_pressed, repeat_token)
                 gesture.connect("released", self._on_repeat_released)
                 gesture.connect("stopped", self._on_repeat_released)
@@ -1328,36 +2524,245 @@ def run_app() -> int:
                 btn.connect("clicked", on_click)
             return btn
 
+        def _build_hinted_key(
+            self,
+            token: str,
+            hint: str,
+            display: Optional[str] = None,
+            weight: float = 1.0,
+            extra_cls: Optional[List[str]] = None,
+            is_row1_digit: bool = False,
+            dynamic_kind: Optional[str] = None,
+        ) -> Gtk.Button:
+            btn = Gtk.Button()
+            self._disable_focus(btn)
+            btn.set_focus_on_click(False)
+            btn.set_hexpand(True)
+            btn.set_size_request(max(18, int(round(weight * 20))), -1)
+            btn.add_css_class("osk-key")
+            for cls in extra_cls or []:
+                btn.add_css_class(cls)
+
+            overlay = Gtk.Overlay()
+            overlay.set_can_target(False)
+            self._disable_focus(overlay)
+
+            main_lbl = Gtk.Label(label=display if display is not None else token)
+            main_lbl.add_css_class("osk-key-main")
+            main_lbl.set_halign(Gtk.Align.CENTER)
+            main_lbl.set_valign(Gtk.Align.CENTER)
+            main_lbl.set_can_target(False)
+            self._disable_focus(main_lbl)
+            overlay.set_child(main_lbl)
+
+            hint_lbl = Gtk.Label(label=hint)
+            hint_lbl.add_css_class("osk-key-hint")
+            hint_lbl.set_halign(Gtk.Align.END)
+            hint_lbl.set_valign(Gtk.Align.START)
+            hint_lbl.set_can_target(False)
+            self._disable_focus(hint_lbl)
+            overlay.add_overlay(hint_lbl)
+
+            btn.set_child(overlay)
+
+            if len(token) == 1 and token.isalpha():
+                self.letter_labels.append((main_lbl, token.lower()))
+            if is_row1_digit:
+                hint_lbl.set_visible(not self._number_row)
+                self.row1_digit_hints.append(hint_lbl)
+            if dynamic_kind == "comma":
+                self.comma_labels.append((main_lbl, ",", "，"))
+            elif dynamic_kind == "dot":
+                self.dot_labels.append((main_lbl, ".", "。"))
+
+            gesture = Gtk.GestureClick()
+            gesture.set_button(1)
+            gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            gesture.connect("pressed", self._on_lp_pressed, btn, hint)
+            gesture.connect("released", self._on_lp_released, btn, token)
+            gesture.connect("stopped", self._on_lp_cancelled, btn)
+            gesture.connect("cancel", self._on_lp_cancelled, btn)
+            btn.add_controller(gesture)
+            return btn
+
+        def _build_key_button(
+            self,
+            token: str,
+            display: Optional[str] = None,
+            weight: float = 1.0,
+            extra_cls: Optional[List[str]] = None,
+            on_click=None,
+        ) -> Gtk.Button:
+            classes = ["osk-key"] + (extra_cls or [])
+            if token == "BackSpace":
+                return self._make_button(
+                    display or "⌫", classes, weight=weight, repeat_token="BackSpace"
+                )
+            if on_click is not None:
+                return self._make_button(
+                    display if display is not None else token,
+                    classes,
+                    weight=weight,
+                    on_click=on_click,
+                )
+            return self._make_button(
+                display if display is not None else token,
+                classes,
+                weight=weight,
+                on_click=lambda _b, t=token: self._send_key_token(t),
+            )
+
+        def _make_row(self, spacing: int = 5) -> Gtk.Box:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
+            row.set_hexpand(True)
+            row.set_homogeneous(False)
+            self._disable_focus(row)
+            return row
+
+        def _make_grid_row(self, spacing: int = 5) -> Gtk.Grid:
+            grid = Gtk.Grid()
+            grid.set_column_homogeneous(True)
+            grid.set_column_spacing(spacing)
+            grid.set_hexpand(True)
+            self._disable_focus(grid)
+            return grid
+
+        def _grid_attach(self, grid: Gtk.Grid, widget: Gtk.Widget, col: int, span: int) -> None:
+            widget.set_size_request(0, -1)
+            widget.set_hexpand(True)
+            grid.attach(widget, col, 0, span, 1)
+
+        def _build_im_key(self, weight: float = 1.05) -> Gtk.Button:
+            btn = self._make_button(
+                "EN", ["osk-key", "osk-fn"], weight=weight, on_click=lambda _b: self._toggle_im(), tooltip="切换中/英文"
+            )
+            self.im_bottom_btns.append(btn)
+            return btn
+
+        def _build_space_key(self, weight: float = 4.6) -> Gtk.Button:
+            btn = self._make_button(
+                "English", ["osk-key", "osk-space"], weight=weight, on_click=lambda _b: self._send_key_token("space")
+            )
+            self.space_btns.append(btn)
+            return btn
+
         def _build_topbar(self) -> Gtk.Box:
             bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             bar.set_name("osk-topbar")
             bar.set_hexpand(True)
+            self._disable_focus(bar)
 
             drag_handle = Gtk.Label(label="⠿")
             drag_handle.set_name("osk-drag-handle")
-            drag_handle.set_focusable(False)
+            self._disable_focus(drag_handle)
             drag_handle.set_visible(self._mode == "floating")
             self.drag_handle = drag_handle
             bar.append(drag_handle)
+
+            topbar_stack = Gtk.Stack()
+            topbar_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+            topbar_stack.set_hexpand(True)
+            self._disable_focus(topbar_stack)
+
+            # Page 1: Gboard utility toolbar
+            toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            toolbar.set_hexpand(True)
+            self._disable_focus(toolbar)
+
+            clip_btn = self._make_button(
+                "󰅍",
+                ["osk-bar-btn"],
+                weight=0.75,
+                on_click=lambda _b: self._toggle_clip_page(),
+                tooltip="剪贴板",
+            )
+            clip_btn.set_hexpand(False)
+            self.clip_btn = clip_btn
+            toolbar.append(clip_btn)
+
+            fn_btn = self._make_button(
+                "󰘳",
+                ["osk-bar-btn"],
+                weight=0.75,
+                on_click=lambda _b: self._toggle_fn_page(),
+                tooltip="编辑 / Fn",
+            )
+            fn_btn.set_hexpand(False)
+            self.fn_btn = fn_btn
+            toolbar.append(fn_btn)
+
+            numrow_btn = self._make_button(
+                "󰎠",
+                ["osk-bar-btn"],
+                weight=0.75,
+                on_click=lambda _b: self._toggle_number_row(),
+                tooltip="显示/隐藏数字行",
+            )
+            numrow_btn.set_hexpand(False)
+            if self._number_row:
+                numrow_btn.add_css_class("osk-active")
+            self.numrow_btn = numrow_btn
+            toolbar.append(numrow_btn)
+
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
+            self._disable_focus(spacer)
+            toolbar.append(spacer)
+
+            shrink_btn = self._make_button(
+                "−", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(-FLOAT_STEP), tooltip="缩小"
+            )
+            shrink_btn.set_hexpand(False)
+            shrink_btn.set_visible(self._mode == "floating")
+            self.shrink_btn = shrink_btn
+            toolbar.append(shrink_btn)
+
+            grow_btn = self._make_button(
+                "+", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(FLOAT_STEP), tooltip="放大"
+            )
+            grow_btn.set_hexpand(False)
+            grow_btn.set_visible(self._mode == "floating")
+            self.grow_btn = grow_btn
+            toolbar.append(grow_btn)
+
+            mode_btn = self._make_button(
+                "󰁅" if self._mode == "floating" else "󰖲",
+                ["osk-bar-btn"],
+                weight=0.75,
+                on_click=lambda _b: self._toggle_mode(),
+                tooltip="停靠底部" if self._mode == "floating" else "悬浮小键盘",
+            )
+            mode_btn.set_hexpand(False)
+            self.mode_btn = mode_btn
+            toolbar.append(mode_btn)
+
+            topbar_stack.add_named(toolbar, "toolbar")
+
+            # Page 2: Fcitx5 preedit + candidates
+            cand_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            cand_row.set_hexpand(True)
+            self._disable_focus(cand_row)
 
             preedit = Gtk.Label(label="")
             preedit.set_name("osk-preedit")
             preedit.set_xalign(0.0)
             preedit.set_visible(False)
+            self._disable_focus(preedit)
             self.preedit_label = preedit
-            bar.append(preedit)
+            cand_row.append(preedit)
 
             scroll = Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
             scroll.set_hexpand(True)
             scroll.set_propagate_natural_height(True)
-            scroll.set_focusable(False)
+            self._disable_focus(scroll)
 
             cand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             cand_box.set_name("osk-candidates")
+            self._disable_focus(cand_box)
             scroll.set_child(cand_box)
             self.cand_box = cand_box
-            bar.append(scroll)
+            cand_row.append(scroll)
 
             prev_btn = self._make_button(
                 "‹", ["osk-tool"], weight=0.6, on_click=lambda _b: self._call_backend("PrevPage")
@@ -1366,7 +2771,7 @@ def run_app() -> int:
             prev_btn.set_sensitive(False)
             prev_btn.set_visible(False)
             self.prev_btn = prev_btn
-            bar.append(prev_btn)
+            cand_row.append(prev_btn)
 
             next_btn = self._make_button(
                 "›", ["osk-tool"], weight=0.6, on_click=lambda _b: self._call_backend("NextPage")
@@ -1375,199 +2780,332 @@ def run_app() -> int:
             next_btn.set_sensitive(False)
             next_btn.set_visible(False)
             self.next_btn = next_btn
-            bar.append(next_btn)
+            cand_row.append(next_btn)
 
-            shrink_btn = self._make_button(
-                "−", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(-FLOAT_STEP)
-            )
-            shrink_btn.set_hexpand(False)
-            shrink_btn.set_visible(self._mode == "floating")
-            self.shrink_btn = shrink_btn
-            bar.append(shrink_btn)
-
-            grow_btn = self._make_button(
-                "+", ["osk-tool"], weight=0.6, on_click=lambda _b: self._resize_float(FLOAT_STEP)
-            )
-            grow_btn.set_hexpand(False)
-            grow_btn.set_visible(self._mode == "floating")
-            self.grow_btn = grow_btn
-            bar.append(grow_btn)
-
-            mode_btn = self._make_button(
-                "底" if self._mode == "floating" else "浮",
-                ["osk-tool"],
-                weight=0.75,
-                on_click=lambda _b: self._toggle_mode(),
-            )
-            mode_btn.set_hexpand(False)
-            self.mode_btn = mode_btn
-            bar.append(mode_btn)
-
-            im_btn = self._make_button(
-                "EN", ["osk-tool"], weight=0.85, on_click=lambda _b: self._toggle_im()
-            )
-            im_btn.set_hexpand(False)
-            im_btn.set_visible(self._mode != "floating")
-            self.im_btn = im_btn
-            bar.append(im_btn)
-
-            fn_btn = self._make_button(
-                "Fn", ["osk-tool"], weight=0.75, on_click=lambda _b: self._toggle_fn_page()
-            )
-            fn_btn.set_hexpand(False)
-            self.fn_btn = fn_btn
-            bar.append(fn_btn)
+            topbar_stack.add_named(cand_row, "candidates")
+            topbar_stack.set_visible_child_name("toolbar")
+            self.topbar_stack = topbar_stack
+            bar.append(topbar_stack)
 
             hide_btn = self._make_button(
-                "✕", ["osk-tool"], weight=0.7, on_click=lambda _b: self._hide_keyboard()
+                "󰌐", ["osk-bar-btn"], weight=0.7, on_click=lambda _b: self._hide_keyboard(), tooltip="收起键盘"
             )
             hide_btn.set_hexpand(False)
             bar.append(hide_btn)
-
             return bar
 
-        def _make_row(self, spacing: int = 5) -> Gtk.Box:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
-            row.set_hexpand(True)
-            row.set_homogeneous(False)
-            return row
-
-        def _build_key_button(self, token: str, display: Optional[str] = None, weight: float = 1.0, extra_cls: Optional[List[str]] = None) -> Gtk.Button:
-            classes = ["osk-key"] + (extra_cls or [])
-            if token == "BackSpace":
-                return self._make_button(
-                    display or "⌫", classes, weight=weight, repeat_token="BackSpace"
-                )
-            btn = self._make_button(
-                display if display is not None else token,
-                classes,
-                weight=weight,
-                on_click=lambda _b, t=token: self._send_key_token(t),
-            )
-            if len(token) == 1 and token.isalpha():
-                self.letter_btns.append((btn, token.lower()))
-            return btn
+        # --- Keyboard Pages (Gboard-inspired) ---
 
         def _build_abc_page(self) -> Gtk.Box:
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             page.set_hexpand(True)
+            self._disable_focus(page)
 
-            # Row 1: digits
+            # Optional dedicated number row (toggled from toolbar)
+            num_row = self._make_row()
+            num_row.set_homogeneous(True)
+            for ch in GBOARD_NUM_ROW:
+                num_row.append(self._build_key_button(ch, ch))
+            num_row.set_visible(self._number_row)
+            self.num_row_box = num_row
+            page.append(num_row)
+
+            # Row 1: q..p with top-right 1..0 hints
             r1 = self._make_row()
             r1.set_homogeneous(True)
-            for ch in "1234567890":
-                r1.append(self._build_key_button(ch))
+            for ch, hint in GBOARD_ABC_ROW1:
+                r1.append(self._build_hinted_key(ch, hint, is_row1_digit=True))
             page.append(r1)
 
-            # Row 2: qwerty
-            r2 = self._make_row()
-            r2.set_homogeneous(True)
-            for ch in "qwertyuiop":
-                r2.append(self._build_key_button(ch))
+            # Row 2: exact 0.5-key staggered a..l on 20-col grid
+            r2 = self._make_grid_row()
+            sp_l = Gtk.Box()
+            self._disable_focus(sp_l)
+            self._grid_attach(r2, sp_l, 0, 1)
+            col = 1
+            for ch, hint in GBOARD_ABC_ROW2:
+                self._grid_attach(r2, self._build_hinted_key(ch, hint), col, 2)
+                col += 2
+            sp_r = Gtk.Box()
+            self._disable_focus(sp_r)
+            self._grid_attach(r2, sp_r, 19, 1)
             page.append(r2)
 
-            # Row 3: asdf (slightly inset for natural thumb reach)
-            r3 = self._make_row()
-            r3.set_margin_start(10)
-            r3.set_margin_end(10)
-            r3.set_homogeneous(True)
-            for ch in "asdfghjkl":
-                r3.append(self._build_key_button(ch))
-            page.append(r3)
-
-            # Row 4: Shift + zxcv + BackSpace
-            r4 = self._make_row()
+            # Row 3: Shift (3) + z..m (7x2) + BackSpace (3) = 20 cols
+            r3 = self._make_grid_row()
             shift_btn = self._make_button(
-                "⇧", ["osk-key", "osk-fn"], weight=1.55, on_click=lambda _b: self._tap_shift()
+                "⇧", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._tap_shift()
             )
             self.shift_btns.append(shift_btn)
-            r4.append(shift_btn)
-            for ch in "zxcvbnm":
-                r4.append(self._build_key_button(ch))
-            r4.append(self._build_key_button("BackSpace", "⌫", weight=1.55, extra_cls=["osk-fn"]))
-            page.append(r4)
+            self._grid_attach(r3, shift_btn, 0, 3)
+            col = 3
+            for ch, hint in GBOARD_ABC_ROW3:
+                self._grid_attach(r3, self._build_hinted_key(ch, hint), col, 2)
+                col += 2
+            self._grid_attach(
+                r3, self._build_key_button("BackSpace", "⌫", weight=1.5, extra_cls=["osk-fn"]), 17, 3
+            )
+            page.append(r3)
 
-            # Row 5: 123, IM, comma, space, dot, Enter
-            r5 = self._make_row()
-            r5.append(
+            # Row 4: Gboard signature bottom row (3 + 2 + 2 + 8 + 2 + 3 = 20 cols)
+            r4 = self._make_grid_row()
+            self._grid_attach(
+                r4,
                 self._make_button(
-                    "123", ["osk-key", "osk-fn"], weight=1.35, on_click=lambda _b: self._set_page("sym")
-                )
+                    "?123", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("sym")
+                ),
+                0,
+                3,
             )
-            im_bottom = self._make_button(
-                "EN", ["osk-key", "osk-fn"], weight=1.1, on_click=lambda _b: self._toggle_im()
+            self._grid_attach(
+                r4, self._build_hinted_key(",", "-", display=",", weight=0.95, dynamic_kind="comma"), 3, 2
             )
-            self.im_bottom_btn = im_bottom
-            r5.append(im_bottom)
-            r5.append(self._build_key_button(",", ",", weight=0.95))
-            r5.append(self._build_key_button("space", "空格", weight=4.6))
-            r5.append(self._build_key_button(".", ".", weight=0.95))
-            r5.append(self._build_key_button("Return", "↵", weight=1.65, extra_cls=["osk-enter"]))
-            page.append(r5)
+            self._grid_attach(r4, self._build_im_key(weight=1.0), 5, 2)
+            self._grid_attach(r4, self._build_space_key(weight=4.0), 7, 8)
+            self._grid_attach(
+                r4, self._build_hinted_key(".", "/", display=".", weight=0.95, dynamic_kind="dot"), 15, 2
+            )
+            self._grid_attach(
+                r4, self._build_key_button("Return", "󰌑", weight=1.5, extra_cls=["osk-enter"]), 17, 3
+            )
+            page.append(r4)
             return page
 
         def _build_sym_page(self) -> Gtk.Box:
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             page.set_hexpand(True)
+            self._disable_focus(page)
 
             r1 = self._make_row()
             r1.set_homogeneous(True)
-            for ch in "1234567890":
-                r1.append(self._build_key_button(ch))
+            for ch in GBOARD_SYM1_ROW1:
+                r1.append(self._build_key_button(ch, ch))
             page.append(r1)
 
             r2 = self._make_row()
             r2.set_homogeneous(True)
-            for ch in "!@#$%^&*()":
-                r2.append(self._build_key_button(ch))
+            for ch in GBOARD_SYM1_ROW2:
+                r2.append(self._build_key_button(ch, ch))
             page.append(r2)
 
-            r3 = self._make_row()
-            r3.set_homogeneous(True)
-            for ch in "-_=+[]{}\\|":
-                r3.append(self._build_key_button(ch))
+            r3 = self._make_grid_row()
+            self._grid_attach(
+                r3,
+                self._make_button(
+                    "=\\<", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("sym2")
+                ),
+                0,
+                3,
+            )
+            col = 3
+            for ch in GBOARD_SYM1_ROW3:
+                self._grid_attach(r3, self._build_key_button(ch, ch), col, 2)
+                col += 2
+            self._grid_attach(
+                r3, self._build_key_button("BackSpace", "⌫", weight=1.5, extra_cls=["osk-fn"]), 17, 3
+            )
             page.append(r3)
 
-            r4 = self._make_row()
-            for ch in ";:'\"`~<>/?":
-                r4.append(self._build_key_button(ch, weight=0.92))
-            r4.append(self._build_key_button("BackSpace", "⌫", weight=1.45, extra_cls=["osk-fn"]))
-            page.append(r4)
-
-            r5 = self._make_row()
-            r5.append(
+            r4 = self._make_grid_row()
+            self._grid_attach(
+                r4,
                 self._make_button(
                     "ABC", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("abc")
-                )
+                ),
+                0,
+                3,
             )
-            r5.append(self._build_key_button(",", ",", weight=1.0))
-            r5.append(self._build_key_button("space", "空格", weight=5.0))
-            r5.append(self._build_key_button(".", ".", weight=1.0))
-            r5.append(self._build_key_button("Return", "↵", weight=1.8, extra_cls=["osk-enter"]))
-            page.append(r5)
+            self._grid_attach(r4, self._build_key_button(",", ",", weight=1.0), 3, 2)
+            self._grid_attach(r4, self._build_im_key(weight=1.0), 5, 2)
+            self._grid_attach(r4, self._build_space_key(weight=4.0), 7, 8)
+            self._grid_attach(r4, self._build_key_button(".", ".", weight=1.0), 15, 2)
+            self._grid_attach(
+                r4, self._build_key_button("Return", "󰌑", weight=1.5, extra_cls=["osk-enter"]), 17, 3
+            )
+            page.append(r4)
+            return page
+
+        def _build_sym2_page(self) -> Gtk.Box:
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            page.set_hexpand(True)
+            self._disable_focus(page)
+
+            r1 = self._make_row()
+            r1.set_homogeneous(True)
+            for ch in GBOARD_SYM2_ROW1:
+                r1.append(self._build_key_button(ch, ch))
+            page.append(r1)
+
+            r2 = self._make_row()
+            r2.set_homogeneous(True)
+            for ch in GBOARD_SYM2_ROW2:
+                r2.append(self._build_key_button(ch, ch))
+            page.append(r2)
+
+            r3 = self._make_grid_row()
+            self._grid_attach(
+                r3,
+                self._make_button(
+                    "?123", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("sym")
+                ),
+                0,
+                3,
+            )
+            col = 3
+            for ch in GBOARD_SYM2_ROW3:
+                self._grid_attach(r3, self._build_key_button(ch, ch), col, 2)
+                col += 2
+            self._grid_attach(
+                r3, self._build_key_button("BackSpace", "⌫", weight=1.5, extra_cls=["osk-fn"]), 17, 3
+            )
+            page.append(r3)
+
+            r4 = self._make_grid_row()
+            self._grid_attach(
+                r4,
+                self._make_button(
+                    "ABC", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("abc")
+                ),
+                0,
+                3,
+            )
+            self._grid_attach(r4, self._build_key_button(",", ",", weight=1.0), 3, 2)
+            self._grid_attach(r4, self._build_im_key(weight=1.0), 5, 2)
+            self._grid_attach(r4, self._build_space_key(weight=4.0), 7, 8)
+            self._grid_attach(r4, self._build_key_button(".", ".", weight=1.0), 15, 2)
+            self._grid_attach(
+                r4, self._build_key_button("Return", "󰌑", weight=1.5, extra_cls=["osk-enter"]), 17, 3
+            )
+            page.append(r4)
             return page
 
         def _build_fn_page(self) -> Gtk.Box:
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             page.set_hexpand(True)
+            self._disable_focus(page)
 
             r1 = self._make_row()
             r1.set_homogeneous(True)
-            for i in range(1, 11):
+            r1.append(self._build_key_button("Escape", "Esc", extra_cls=["osk-fn"]))
+            r1.append(self._build_key_button("Tab", "Tab", extra_cls=["osk-fn"]))
+            r1.append(
+                self._build_key_button(
+                    "a", "全选", extra_cls=["osk-fn"], on_click=lambda _b: self._send_combo("a", ctrl=True)
+                )
+            )
+            r1.append(
+                self._build_key_button(
+                    "c", "复制", extra_cls=["osk-fn"], on_click=lambda _b: self._send_universal_copy()
+                )
+            )
+            r1.append(
+                self._build_key_button(
+                    "x", "剪切", extra_cls=["osk-fn"], on_click=lambda _b: self._send_combo("x", ctrl=True)
+                )
+            )
+            r1.append(
+                self._build_key_button(
+                    "v", "粘贴", extra_cls=["osk-fn"], on_click=lambda _b: _run_universal_paste_async()
+                )
+            )
+            r1.append(self._build_key_button("Prior", "PgUp", extra_cls=["osk-fn"]))
+            r1.append(self._build_key_button("Next", "PgDn", extra_cls=["osk-fn"]))
+            page.append(r1)
+
+            r2 = self._make_row()
+            r2.set_homogeneous(True)
+            ctrl_btn = self._make_button(
+                "Ctrl", ["osk-key", "osk-fn"], on_click=lambda _b: self._toggle_ctrl()
+            )
+            self.ctrl_btns.append(ctrl_btn)
+            alt_btn = self._make_button(
+                "Alt", ["osk-key", "osk-fn"], on_click=lambda _b: self._toggle_alt()
+            )
+            self.alt_btns.append(alt_btn)
+            shift_btn = self._make_button(
+                "⇧", ["osk-key", "osk-fn"], on_click=lambda _b: self._tap_shift()
+            )
+            self.shift_btns.append(shift_btn)
+            r2.append(ctrl_btn)
+            r2.append(alt_btn)
+            r2.append(shift_btn)
+            r2.append(self._build_key_button("Home", "Home", extra_cls=["osk-fn"]))
+            r2.append(self._build_key_button("Up", "↑", extra_cls=["osk-fn"]))
+            r2.append(self._build_key_button("End", "End", extra_cls=["osk-fn"]))
+            r2.append(self._build_key_button("Delete", "Del", extra_cls=["osk-fn"]))
+            page.append(r2)
+
+            r3 = self._make_row()
+            r3.set_homogeneous(True)
+            r3.append(
+                self._make_button(
+                    "F1-12", ["osk-key", "osk-fn"], on_click=lambda _b: self._set_page("fn2")
+                )
+            )
+            r3.append(
+                self._build_key_button(
+                    "z", "撤销", extra_cls=["osk-fn"], on_click=lambda _b: self._send_combo("z", ctrl=True)
+                )
+            )
+            r3.append(
+                self._build_key_button(
+                    "y", "重做", extra_cls=["osk-fn"], on_click=lambda _b: self._send_combo("y", ctrl=True)
+                )
+            )
+            r3.append(self._build_key_button("Left", "←", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("Down", "↓", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("Right", "→", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("BackSpace", "⌫", extra_cls=["osk-fn"]))
+            page.append(r3)
+
+            r4 = self._make_grid_row()
+            self._grid_attach(
+                r4,
+                self._make_button(
+                    "ABC", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("abc")
+                ),
+                0,
+                3,
+            )
+            self._grid_attach(
+                r4,
+                self._make_button(
+                    "?123", ["osk-key", "osk-fn"], weight=1.0, on_click=lambda _b: self._set_page("sym")
+                ),
+                3,
+                2,
+            )
+            self._grid_attach(r4, self._build_im_key(weight=1.0), 5, 2)
+            self._grid_attach(r4, self._build_space_key(weight=4.0), 7, 8)
+            self._grid_attach(
+                r4,
+                self._make_button(
+                    "󰅍", ["osk-key", "osk-fn"], weight=1.0, on_click=lambda _b: self._set_page("clip"), tooltip="剪贴板"
+                ),
+                15,
+                2,
+            )
+            self._grid_attach(
+                r4, self._build_key_button("Return", "󰌑", weight=1.5, extra_cls=["osk-enter"]), 17, 3
+            )
+            page.append(r4)
+            return page
+
+        def _build_fn2_page(self) -> Gtk.Box:
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            page.set_hexpand(True)
+            self._disable_focus(page)
+
+            r1 = self._make_row()
+            r1.set_homogeneous(True)
+            for i in range(1, 7):
                 r1.append(self._build_key_button(f"F{i}", f"F{i}", extra_cls=["osk-fn"]))
             page.append(r1)
 
             r2 = self._make_row()
             r2.set_homogeneous(True)
-            r2.append(self._build_key_button("Escape", "Esc", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("Tab", "Tab", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("F11", "F11", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("F12", "F12", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("Home", "Home", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("End", "End", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("Prior", "PgUp", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("Next", "PgDn", extra_cls=["osk-fn"]))
-            r2.append(self._build_key_button("Delete", "Del", extra_cls=["osk-fn"]))
+            for i in range(7, 13):
+                r2.append(self._build_key_button(f"F{i}", f"F{i}", extra_cls=["osk-fn"]))
             page.append(r2)
 
             r3 = self._make_row()
@@ -1587,54 +3125,366 @@ def run_app() -> int:
             r3.append(ctrl_btn)
             r3.append(alt_btn)
             r3.append(shift_btn)
-            r3.append(self._build_key_button("Up", "↑", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("Escape", "Esc", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("Tab", "Tab", extra_cls=["osk-fn"]))
+            r3.append(self._build_key_button("Delete", "Del", extra_cls=["osk-fn"]))
             r3.append(self._build_key_button("BackSpace", "⌫", extra_cls=["osk-fn"]))
             page.append(r3)
 
-            r4 = self._make_row()
-            r4.set_homogeneous(True)
-            r4.append(self._build_key_button("Left", "←", extra_cls=["osk-fn"]))
-            r4.append(self._build_key_button("Down", "↓", extra_cls=["osk-fn"]))
-            r4.append(self._build_key_button("Right", "→", extra_cls=["osk-fn"]))
-            r4.append(self._build_key_button("Return", "↵", extra_cls=["osk-enter"]))
-            page.append(r4)
-
-            r5 = self._make_row()
-            r5.append(
+            r4 = self._make_grid_row()
+            self._grid_attach(
+                r4,
                 self._make_button(
                     "ABC", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("abc")
-                )
+                ),
+                0,
+                3,
             )
-            r5.append(
+            self._grid_attach(
+                r4,
                 self._make_button(
-                    "123", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._set_page("sym")
-                )
+                    "编辑", ["osk-key", "osk-fn"], weight=1.0, on_click=lambda _b: self._set_page("fn")
+                ),
+                3,
+                2,
             )
-            r5.append(self._build_key_button("space", "空格", weight=5.5))
-            r5.append(
+            self._grid_attach(
+                r4,
                 self._make_button(
-                    "隐藏", ["osk-key", "osk-fn"], weight=1.5, on_click=lambda _b: self._hide_keyboard()
-                )
+                    "?123", ["osk-key", "osk-fn"], weight=1.0, on_click=lambda _b: self._set_page("sym")
+                ),
+                5,
+                2,
             )
-            page.append(r5)
+            self._grid_attach(r4, self._build_space_key(weight=5.0), 7, 10)
+            self._grid_attach(
+                r4, self._build_key_button("Return", "󰌑", weight=1.5, extra_cls=["osk-enter"]), 17, 3
+            )
+            page.append(r4)
             return page
 
-        # --- State & UI updates ---
+        def _build_clip_page(self) -> Gtk.Box:
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            page.set_hexpand(True)
+            self._disable_focus(page)
+
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            header.set_name("osk-clip-header")
+            self._disable_focus(header)
+
+            back_btn = self._make_button(
+                "󰁍", ["osk-clip-head-btn"], weight=0.6, on_click=lambda _b: self._set_page("abc"), tooltip="返回键盘"
+            )
+            back_btn.set_hexpand(False)
+            header.append(back_btn)
+
+            title = Gtk.Label(label="剪贴板")
+            title.set_name("osk-clip-title")
+            self._disable_focus(title)
+            header.append(title)
+
+            count = Gtk.Label(label="")
+            count.set_name("osk-clip-count")
+            self._disable_focus(count)
+            self.clip_count_label = count
+            header.append(count)
+
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
+            self._disable_focus(spacer)
+            header.append(spacer)
+
+            paste_now = self._make_button(
+                "粘贴当前",
+                ["osk-clip-head-btn"],
+                weight=0.8,
+                on_click=lambda _b: _run_universal_paste_async(),
+            )
+            paste_now.set_hexpand(False)
+            header.append(paste_now)
+
+            clear_btn = self._make_button(
+                "清空",
+                ["osk-clip-head-btn"],
+                weight=0.7,
+                on_click=lambda _b: self._on_clear_clip_clicked(),
+                tooltip="清空未固定的历史记录",
+            )
+            clear_btn.set_hexpand(False)
+            self.clip_clear_btn = clear_btn
+            header.append(clear_btn)
+            page.append(header)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_hexpand(True)
+            scroll.set_vexpand(False)
+            scroll.set_propagate_natural_height(True)
+            scroll.set_min_content_height(172)
+            scroll.set_max_content_height(172)
+            self._disable_focus(scroll)
+
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            body.set_hexpand(True)
+            self._disable_focus(body)
+
+            empty = Gtk.Label(label="剪贴板为空\n复制内容后将自动记录在这里")
+            empty.add_css_class("osk-clip-empty")
+            empty.set_justify(Gtk.Justification.CENTER)
+            empty.set_visible(False)
+            self._disable_focus(empty)
+            self.clip_empty_label = empty
+            body.append(empty)
+
+            flow = Gtk.FlowBox()
+            flow.set_homogeneous(True)
+            flow.set_column_spacing(6)
+            flow.set_row_spacing(6)
+            flow.set_min_children_per_line(1)
+            flow.set_max_children_per_line(2)
+            flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            flow.set_activate_on_single_click(False)
+            flow.set_valign(Gtk.Align.START)
+            self._disable_focus(flow)
+            self.clip_flowbox = flow
+            body.append(flow)
+
+            scroll.set_child(body)
+            self.clip_scroll = scroll
+            page.append(scroll)
+            return page
+
+        # --- Clipboard Panel Actions ---
+
+        def _disarm_clip_clear(self) -> bool:
+            if self._clip_clear_timer_id:
+                GLib.source_remove(self._clip_clear_timer_id)
+                self._clip_clear_timer_id = 0
+            self._clip_clear_armed = False
+            if self.clip_clear_btn is not None:
+                self.clip_clear_btn.set_label("清空")
+                self.clip_clear_btn.remove_css_class("osk-urgent")
+            return GLib.SOURCE_REMOVE
+
+        def _on_clear_clip_clicked(self) -> None:
+            if not self._clip_clear_armed:
+                self._clip_clear_armed = True
+                if self.clip_clear_btn is not None:
+                    self.clip_clear_btn.set_label("确认清空?")
+                    self.clip_clear_btn.add_css_class("osk-urgent")
+                if self._clip_clear_timer_id:
+                    GLib.source_remove(self._clip_clear_timer_id)
+                self._clip_clear_timer_id = GLib.timeout_add(3500, self._disarm_clip_clear)
+                return
+
+            self._disarm_clip_clear()
+            cleared_via_shell = False
+            if shutil.which("omarchy-shell"):
+                try:
+                    res = subprocess.run(
+                        ["omarchy-shell", "-q", "shell", "call", "omarchy.clipboard", "confirmClearHistory", ""],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    cleared_via_shell = res.returncode == 0
+                except Exception:
+                    cleared_via_shell = False
+            if not cleared_via_shell:
+                try:
+                    self._clip_history_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = self._clip_history_path.with_suffix(".json.tmp")
+                    tmp.write_text("[]\n", encoding="utf-8")
+                    tmp.replace(self._clip_history_path)
+                except OSError:
+                    pass
+            self._clip_store["hidden"] = []
+            save_clipboard_store(self._clip_store_path, self._clip_store)
+            self._reload_clipboard_ui()
+
+        def _reload_clipboard_ui(self) -> None:
+            if self.clip_flowbox is None:
+                return
+            history = load_omarchy_clipboard_history(self._clip_history_path)
+            self._clip_store = load_clipboard_store(self._clip_store_path)
+            items, changed = merge_clipboard_entries(history, self._clip_store)
+            if changed:
+                save_clipboard_store(self._clip_store_path, self._clip_store)
+
+            child = self.clip_flowbox.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.clip_flowbox.remove(child)
+                child = nxt
+
+            pin_count = sum(1 for it in items if it["pinned"])
+            if self.clip_count_label is not None:
+                if not items:
+                    self.clip_count_label.set_text("")
+                elif pin_count > 0:
+                    self.clip_count_label.set_text(f"{len(items)} 项 · {pin_count} 固定")
+                else:
+                    self.clip_count_label.set_text(f"{len(items)} 项")
+
+            if self.clip_empty_label is not None:
+                self.clip_empty_label.set_visible(len(items) == 0)
+            self.clip_flowbox.set_visible(len(items) > 0)
+
+            for item in items:
+                card = self._build_clip_card(item["entry"], bool(item["pinned"]))
+                fb_child = Gtk.FlowBoxChild()
+                self._disable_focus(fb_child)
+                fb_child.set_child(card)
+                self.clip_flowbox.append(fb_child)
+
+        def _build_clip_card(self, entry: Dict[str, Any], pinned: bool) -> Gtk.Box:
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            card.add_css_class("osk-clip-card")
+            if pinned:
+                card.add_css_class("osk-clip-pinned")
+            card.set_hexpand(True)
+            self._disable_focus(card)
+
+            preview, badge = format_clipboard_preview(entry, max_chars=96)
+            body_btn = Gtk.Button()
+            body_btn.add_css_class("osk-clip-body")
+            body_btn.set_hexpand(True)
+            body_btn.set_focus_on_click(False)
+            self._disable_focus(body_btn)
+
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            inner.set_can_target(False)
+            self._disable_focus(inner)
+
+            if entry.get("type") == "image":
+                img_path = Path(str(entry.get("path") or ""))
+                if img_path.is_file():
+                    try:
+                        pic = Gtk.Picture.new_for_filename(str(img_path))
+                        pic.set_size_request(36, 36)
+                        pic.set_can_shrink(True)
+                        pic.set_content_fit(Gtk.ContentFit.COVER)
+                        pic.set_can_target(False)
+                        self._disable_focus(pic)
+                        inner.append(pic)
+                    except Exception:
+                        pass
+
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text_col.set_hexpand(True)
+            text_col.set_valign(Gtk.Align.CENTER)
+            text_col.set_can_target(False)
+            self._disable_focus(text_col)
+
+            prev_lbl = Gtk.Label(label=preview)
+            prev_lbl.add_css_class("osk-clip-preview")
+            prev_lbl.set_xalign(0.0)
+            prev_lbl.set_wrap(True)
+            prev_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            prev_lbl.set_lines(2)
+            prev_lbl.set_max_width_chars(28)
+            prev_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            prev_lbl.set_can_target(False)
+            self._disable_focus(prev_lbl)
+            text_col.append(prev_lbl)
+
+            meta_text = f"󰐃 已固定 · {badge}" if pinned else badge
+            meta_lbl = Gtk.Label(label=meta_text)
+            meta_lbl.add_css_class("osk-clip-meta")
+            if pinned:
+                meta_lbl.add_css_class("osk-clip-meta-pin")
+            meta_lbl.set_xalign(0.0)
+            meta_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            meta_lbl.set_can_target(False)
+            self._disable_focus(meta_lbl)
+            text_col.append(meta_lbl)
+
+            inner.append(text_col)
+            body_btn.set_child(inner)
+            body_btn.connect("clicked", lambda _b, e=entry, c=card: self._on_clip_card_clicked(e, c))
+            card.append(body_btn)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            actions.set_valign(Gtk.Align.CENTER)
+            self._disable_focus(actions)
+
+            pin_btn = Gtk.Button(label="󰐃" if pinned else "󰤱")
+            pin_btn.add_css_class("osk-clip-action")
+            if pinned:
+                pin_btn.add_css_class("osk-active")
+            pin_btn.set_tooltip_text("取消固定" if pinned else "固定")
+            pin_btn.set_focus_on_click(False)
+            self._disable_focus(pin_btn)
+            pin_btn.connect("clicked", lambda _b, e=entry: self._on_clip_pin_clicked(e))
+            actions.append(pin_btn)
+
+            del_btn = Gtk.Button(label="󰆴")
+            del_btn.add_css_class("osk-clip-action")
+            del_btn.add_css_class("osk-delete")
+            del_btn.set_tooltip_text("删除")
+            del_btn.set_focus_on_click(False)
+            self._disable_focus(del_btn)
+            del_btn.connect("clicked", lambda _b, e=entry, p=pinned: self._on_clip_delete_clicked(e, p))
+            actions.append(del_btn)
+
+            card.append(actions)
+            return card
+
+        def _on_clip_card_clicked(self, entry: Dict[str, Any], card: Gtk.Box) -> None:
+            card.add_css_class("osk-clip-pasted")
+            GLib.timeout_add(500, lambda c=card: (c.remove_css_class("osk-clip-pasted"), GLib.SOURCE_REMOVE)[1])
+            _paste_clipboard_entry_async(entry)
+
+        def _on_clip_pin_clicked(self, entry: Dict[str, Any]) -> None:
+            toggle_clipboard_pin(self._clip_store, entry)
+            save_clipboard_store(self._clip_store_path, self._clip_store)
+            self._reload_clipboard_ui()
+
+        def _on_clip_delete_clicked(self, entry: Dict[str, Any], pinned: bool) -> None:
+            delete_clipboard_entry(self._clip_store, entry, pinned)
+            save_clipboard_store(self._clip_store_path, self._clip_store)
+            self._reload_clipboard_ui()
+
+        # --- State & UI Updates ---
+
+        def _sync_topbar_mode(self) -> None:
+            if self.topbar_stack is None:
+                return
+            show_cands = (bool(self._preedit_text) or self._has_candidates) and self._page != "clip"
+            self.topbar_stack.set_visible_child_name("candidates" if show_cands else "toolbar")
 
         def _set_page(self, page: str) -> None:
+            if page not in VALID_PAGES:
+                return
             self._page = page
+            if page != "clip":
+                self._disarm_clip_clear()
+            else:
+                self._reload_clipboard_ui()
             if self.stack is not None:
                 self.stack.set_visible_child_name(page)
             if self.fn_btn is not None:
-                if page == "fn":
+                if page in ("fn", "fn2"):
                     self.fn_btn.add_css_class("osk-active")
                 else:
                     self.fn_btn.remove_css_class("osk-active")
+            if self.clip_btn is not None:
+                if page == "clip":
+                    self.clip_btn.add_css_class("osk-active")
+                else:
+                    self.clip_btn.remove_css_class("osk-active")
+            self._sync_topbar_mode()
             if self._mode == "floating":
                 GLib.idle_add(self._refresh_floating_input_region)
+            elif self._visible:
+                GLib.idle_add(self._publish_docked_rect)
 
         def _toggle_fn_page(self) -> None:
-            self._set_page("abc" if self._page == "fn" else "fn")
+            self._set_page("abc" if self._page in ("fn", "fn2") else "fn")
+
+        def _toggle_clip_page(self) -> None:
+            self._set_page("abc" if self._page == "clip" else "clip")
 
         def _tap_shift(self) -> None:
             now = time.monotonic()
@@ -1698,22 +3548,41 @@ def run_app() -> int:
                 else:
                     btn.remove_css_class("osk-active")
             upper = self._shift_mode in (1, 2)
-            for btn, lower in self.letter_btns:
-                btn.set_label(lower.upper() if upper else lower)
+            for lbl, lower in self.letter_labels:
+                lbl.set_text(lower.upper() if upper else lower)
+
+        def _update_space_labels(self) -> None:
+            is_mini = self._mode == "floating" and floating_size_class(self._float_w or 494) == "osk-mini"
+            if self._is_zh:
+                label = "拼音"
+            else:
+                label = "EN" if is_mini else "English"
+            for btn in self.space_btns:
+                btn.set_label(label)
 
         def _update_im_labels(self, im_name: str) -> None:
             self._current_im = im_name or ""
-            is_zh = any(tok in self._current_im.lower() for tok in ("pinyin", "rime", "shuangpin", "wbx", "wubi", "cangjie"))
-            text = "拼" if is_zh else "EN"
-            for btn in (self.im_btn, self.im_bottom_btn):
-                if btn is not None:
-                    btn.set_label(text)
-                    if is_zh:
-                        btn.add_css_class("osk-active")
-                    else:
-                        btn.remove_css_class("osk-active")
+            is_zh = any(
+                tok in self._current_im.lower()
+                for tok in ("pinyin", "rime", "shuangpin", "wbx", "wubi", "cangjie")
+            )
+            self._is_zh = is_zh
+            im_label = "中" if is_zh else "EN"
+            for btn in self.im_bottom_btns:
+                btn.set_label(im_label)
+                if is_zh:
+                    btn.add_css_class("osk-im-zh")
+                else:
+                    btn.remove_css_class("osk-im-zh")
+            for lbl, en_ch, zh_ch in self.comma_labels:
+                lbl.set_text(zh_ch if is_zh else en_ch)
+            for lbl, en_ch, zh_ch in self.dot_labels:
+                lbl.set_text(zh_ch if is_zh else en_ch)
+            self._update_space_labels()
 
         def _clear_candidates(self) -> None:
+            self._preedit_text = ""
+            self._has_candidates = False
             if self.preedit_label is not None:
                 self.preedit_label.set_text("")
                 self.preedit_label.set_visible(False)
@@ -1729,6 +3598,7 @@ def run_app() -> int:
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(False)
                 self.next_btn.set_visible(False)
+            self._sync_topbar_mode()
             if self._mode == "floating":
                 GLib.idle_add(self._refresh_floating_input_region)
 
@@ -1746,15 +3616,19 @@ def run_app() -> int:
                 nxt = child.get_next_sibling()
                 self.cand_box.remove(child)
                 child = nxt
-            for idx, text in slice_candidates(candidates, cursor_idx):
+            sliced = slice_candidates(candidates, cursor_idx)
+            self._has_candidates = len(sliced) > 0
+            for idx, text in sliced:
                 btn = Gtk.Button(label=text)
-                btn.set_focusable(False)
-                btn.set_can_focus(False)
+                self._disable_focus(btn)
                 btn.set_focus_on_click(False)
                 btn.add_css_class("osk-cand")
                 if idx == cursor_idx:
                     btn.add_css_class("osk-cand-active")
-                btn.connect("clicked", lambda _b, i=idx: self._call_backend("SelectCandidate", GLib.Variant("(i)", (i,))))
+                btn.connect(
+                    "clicked",
+                    lambda _b, i=idx: self._call_backend("SelectCandidate", GLib.Variant("(i)", (i,))),
+                )
                 self.cand_box.append(btn)
             show_paging = bool(has_prev or has_next)
             if self.prev_btn is not None:
@@ -1763,10 +3637,57 @@ def run_app() -> int:
             if self.next_btn is not None:
                 self.next_btn.set_sensitive(bool(has_next))
                 self.next_btn.set_visible(show_paging)
+            self._sync_topbar_mode()
             if self._mode == "floating":
                 GLib.idle_add(self._refresh_floating_input_region)
 
-        # --- Key repeat for BackSpace ---
+        # --- Long-Press Handling for Hinted Keys ---
+
+        def _cancel_lp(self) -> None:
+            if self._lp_timer_id:
+                GLib.source_remove(self._lp_timer_id)
+                self._lp_timer_id = 0
+            if self._lp_btn is not None:
+                self._lp_btn.remove_css_class("osk-key-down")
+                self._lp_btn = None
+
+        def _on_lp_pressed(self, _gesture, _n_press: int, _x: float, _y: float, btn: Gtk.Button, hint: str) -> None:
+            self._cancel_lp()
+            self._lp_fired = False
+            self._lp_btn = btn
+            btn.add_css_class("osk-key-down")
+            self._lp_timer_id = GLib.timeout_add(LONG_PRESS_MS, self._on_lp_timeout, btn, hint)
+
+        def _on_lp_timeout(self, btn: Gtk.Button, hint: str) -> bool:
+            self._lp_timer_id = 0
+            self._lp_fired = True
+            btn.remove_css_class("osk-key-down")
+            btn.add_css_class("osk-longpress-flash")
+            GLib.timeout_add(160, lambda b=btn: (b.remove_css_class("osk-longpress-flash"), GLib.SOURCE_REMOVE)[1])
+            self._send_key_token(hint)
+            return GLib.SOURCE_REMOVE
+
+        def _on_lp_released(self, _gesture, _n_press: int, x: float, y: float, btn: Gtk.Button, token: str) -> None:
+            fired = self._lp_fired
+            self._cancel_lp()
+            btn.remove_css_class("osk-key-down")
+            if fired:
+                self._lp_fired = False
+                return
+            w = btn.get_width()
+            h = btn.get_height()
+            tol = 8.0
+            if (w <= 0 or (-tol <= x <= w + tol)) and (h <= 0 or (-tol <= y <= h + tol)):
+                self._send_key_token(token)
+
+        def _on_lp_cancelled(self, _gesture, *_args) -> None:
+            btn = self._lp_btn
+            self._cancel_lp()
+            if btn is not None:
+                btn.remove_css_class("osk-key-down")
+            self._lp_fired = False
+
+        # --- Key Repeat for BackSpace ---
 
         def _cancel_repeat(self) -> None:
             if self._repeat_delay_id:
@@ -1794,22 +3715,22 @@ def run_app() -> int:
         def _on_repeat_released(self, *_args) -> None:
             self._cancel_repeat()
 
-        # --- Layer-surface show/hide ---
+        # --- Layer-Surface Show/Hide ---
 
         def _show_keyboard(self) -> None:
             if self.win is None:
                 self._build_window()
             assert self.win is not None
             now = time.monotonic()
-            # Debounce rapid duplicate ShowVirtualKeyboard bursts (e.g. compositor focus settle)
             if self._visible and (now - self._last_show_ts) < 0.15:
                 return
             self._last_show_ts = now
             self._visible = True
+            self._reload_theme(force=False)
+            if self._page == "clip":
+                self._reload_clipboard_ui()
             self._refresh_current_im()
             self._sync_monitor_geometry()
-            # Unmap then re-present on an idle turn so Hyprland stacks tb323fu-osk above any
-            # already-mapped WlrLayer.OVERLAY surface such as omarchy-keyboard-panel.
             self.win.set_visible(False)
             if not self._present_pending:
                 self._present_pending = True
@@ -1829,6 +3750,8 @@ def run_app() -> int:
 
         def _hide_keyboard(self) -> None:
             self._cancel_repeat()
+            self._cancel_lp()
+            self._disarm_clip_clear()
             self._dragging = False
             self._visible = False
             self._clear_rect_file()
@@ -1838,7 +3761,7 @@ def run_app() -> int:
                 self.win.set_visible(False)
             self._call_backend("ProcessVisibilityEvent", GLib.Variant("(b)", (False,)))
 
-        # --- D-Bus client calls to Fcitx5 ---
+        # --- D-Bus Client Calls to Fcitx5 ---
 
         def _call_backend(self, method: str, params: Optional[GLib.Variant] = None) -> None:
             if self.conn is None:
@@ -1855,6 +3778,48 @@ def run_app() -> int:
                 None,
                 None,
             )
+
+        def _send_combo(self, token: str, shift: bool = False, ctrl: bool = False, alt: bool = False) -> None:
+            if shutil.which("wtype"):
+                argv = build_wtype_args(token, shift=shift, ctrl=ctrl, alt=alt)
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
+                    threading.Thread(target=proc.wait, daemon=True).start()
+                    return
+                except OSError as exc:
+                    print(f"tb323fu-fcitx5-osk: wtype failed: {exc}", file=sys.stderr)
+            try:
+                keyval, keycode, state = resolve_key_event(token, shift=shift, ctrl=ctrl, alt=alt)
+                ts = int(time.monotonic() * 1000) & 0xFFFFFFFF
+                self._call_backend("ProcessKeyEvent", GLib.Variant("(uuubu)", (keyval, keycode, state, False, ts)))
+                self._call_backend("ProcessKeyEvent", GLib.Variant("(uuubu)", (keyval, keycode, state, True, ts)))
+            except KeyError:
+                pass
+
+        def _send_universal_copy(self) -> None:
+            def _worker() -> None:
+                is_term = _active_window_is_terminal()
+                if shutil.which("wtype"):
+                    argv = build_wtype_args("c", shift=is_term, ctrl=True)
+                    try:
+                        subprocess.run(
+                            argv,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        return
+                    except Exception:
+                        pass
+                GLib.idle_add(lambda: (self._send_combo("c", shift=is_term, ctrl=True), GLib.SOURCE_REMOVE)[1])
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def _send_key_token(self, token: str) -> None:
             shift = self._shift_mode == 1
@@ -1945,7 +3910,7 @@ def run_app() -> int:
             )
             return GLib.SOURCE_REMOVE
 
-        # --- D-Bus server for org.fcitx.Fcitx5.VirtualKeyboard ---
+        # --- D-Bus Server for org.fcitx.Fcitx5.VirtualKeyboard ---
 
         def _setup_dbus(self) -> None:
             self.owner_id = Gio.bus_own_name(
@@ -1997,6 +3962,16 @@ def run_app() -> int:
                 self._mode = mode
                 self._apply_layout(remap_if_visible=True)
                 self._persist_state()
+                invocation.return_value(None)
+            elif method_name == "SetPage":
+                page = parameters.unpack()[0]
+                if page not in VALID_PAGES:
+                    invocation.return_dbus_error(
+                        f"{OSK_CTRL_IFACE}.InvalidArgs",
+                        f"Invalid page: {page}",
+                    )
+                    return
+                self._set_page(page)
                 invocation.return_value(None)
             elif method_name == "SetFloatGeometry":
                 req_w, req_x, req_y = parameters.unpack()
@@ -2067,9 +4042,11 @@ def run_app() -> int:
                 invocation.return_value(GLib.Variant("(b)", (self._visible,)))
             elif method_name == "UpdatePreeditArea":
                 preedit = parameters.unpack()[0]
+                self._preedit_text = preedit or ""
                 if self.preedit_label is not None:
-                    self.preedit_label.set_text(preedit)
-                    self.preedit_label.set_visible(bool(preedit))
+                    self.preedit_label.set_text(self._preedit_text)
+                    self.preedit_label.set_visible(bool(self._preedit_text))
+                self._sync_topbar_mode()
                 invocation.return_value(None)
             elif method_name == "UpdatePreeditCaret":
                 invocation.return_value(None)

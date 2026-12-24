@@ -40,7 +40,11 @@
 - Omarchy 4.6.2 使用 Hyprland 0.57.2 Lua 配置，`tb323fu-omarchy-support` 通过在 `/etc/skel/.config/hypr/hyprland.lua` 与用户 `~/.config/hypr/hyprland.lua` 末尾追加 `dofile("/usr/share/tb323fu-omarchy/hypr-tablet.lua")` 无侵入挂载。
 - 平板控制中心以原生 Quickshell Bar Widget + `PopupCard` 实现（`tb323fu.tablet-controls`），未展开时不启动任何后台轮询定时器；全部底层控制通过 `tb323fu-ctl --json status` 和本包脚本完成，不直接写入受保护 sysfs 节点。包含相机背灯 `aw22127` 五档模式、旁路充电、双击亮屏、手电筒、刷新率、旋转锁、性能模式、`tb323fu-settings` 入口与二次确认切回 Android。
 - 触摸屏屏幕键盘采用自研原生 Wayland Overlay 键盘 `tb323fu-fcitx5-osk`（GTK4 + `gtk4-layer-shell`，`Layer.OVERLAY` + `KeyboardMode.NONE` + `set_focusable(False)`），重新显示时 unmap/re-present 以叠加在 Omarchy 全屏 `omarchy-keyboard-panel` 上方，不会在点击 Wi-Fi 密码框时误关弹窗。
-  - 支持 **`浮` / `底`** 切换底部全宽与圆角悬浮小键盘，悬浮模式支持 `⠿` 手柄拖拽移动、`−`/`+` 缩放（`340–860px`）、紧凑/迷你密度自适应与 `~/.config/tb323fu/osk.json` 持久化，并暴露 `org.tb323fu.Osk1` D-Bus 控制接口。
+  - **Omarchy 实时主题引擎**：监听 `~/.local/state/omarchy/current/theme.generation`、`~/.config/omarchy/shell.toml` 与 `~/.config/fontconfig/fonts.conf`，实时解析 `colors.toml`、`shell.toml`（含 `popups.border` / `popups.background-alpha`）、`fc-match monospace` 与 Hyprland `decoration:rounding`，兼容深色/浅色主题切换且无需重启。
+  - **Android Gboard 布局**：采用 20 列等宽 `Gtk.Grid` 实现标准半键交错（`a..l`）与加宽空格键（40% 宽），精简 4 行主键盘支持长按右上角提示输入数字/符号（可选顶栏 `123` 开关切换独立数字行）；双模顶栏在无输入时展示工具条（剪贴板、编辑/Fn、数字行、缩放、浮/底切换、收起），有 preedit/候选词时自动切换为 Fcitx5 候选栏；包含 `?123` / `=\<` 双符号页、文本编辑/Linux 控制页（`Esc`/`Tab`/`Ctrl`/`Alt`/方向键/全选/通用复制/剪切/粘贴/撤销/重做）及 `F1–F12` 页，并随中/英文输入法自动切换 `，`/`。`/`中`/`拼音` 与 `,`/`.`/`EN`/`English`。
+  - **内置剪贴板面板**：直接读取 `~/.local/state/omarchy/clipboard-history.json` 并监听变动，通过 `~/.config/tb323fu/clipboard-pins.json`（`0600` 原子写入）持久化置顶项与隐藏项（支持自动解除重复制项隐藏）；点击卡片通过 `wl-copy` + `hyprctl dispatch 'o.universal_paste'` 通用粘贴（终端 `Ctrl+Shift+V`、其余 `Ctrl+V`），支持二次确认清空未固定历史（调用 `omarchy.clipboard confirmClearHistory`）。
+  - 支持 **`浮` / `底`** 切换底部全宽与悬浮小键盘，悬浮模式支持 `⠿` 手柄拖拽移动、`−`/`+` 缩放（`340–860px`）、紧凑/迷你密度自适应与 `~/.config/tb323fu/osk.json` 持久化（含横竖屏独立坐标），并暴露 `org.tb323fu.Osk1` D-Bus 控制接口（含 `SetPage`）。
+  - 虚拟触控板 `usr/share/tb323fu-omarchy/trackpad/shell.qml` 同步接入 Omarchy 实时主题引擎（`colors.toml`、`shell.toml`、`decoration:rounding` 与 `monospace`），保留 `tb323fu-trackpad-injector` 死区命中框及 IPC 协议，采用凹陷点阵触控区与状态胶囊指示。
   - 配合 `~/.config/fcitx5/conf/waylandim.conf` 的 `PreferKeyEvent=False`（使 `fcitx5` `waylandim` 经 `zwp_input_method_v2.commit_string()` 正确提交大写与符号），`Ctrl`/`Alt` 组合键通过 `wtype` 发送真实 Wayland 修饰键。
   - 兼容 Fcitx5 拼音与 `fcitx5-rime`（含万象拼音 `rime-wanxiang` + `wanxiang-lts-zh-hans.gram`），候选词单次渲染上限 40 条以避免 ~200 条扁平列表造成卡顿。
   - 由 `tb323fu-osk-watcher` 检测外接物理键盘插拔自动管理；手动开关优先级高于自动逻辑。
